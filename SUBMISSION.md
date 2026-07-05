@@ -148,6 +148,8 @@ TBD.
 
 This replaces both halves of the fragile pair, and both are now deleted: the legacy Celery task with its uncoordinated `self.retry()` (able to double-process against the Redis retry queue), and `retry_queue.py` itself (same Redis as the thing it backed up, non-atomic dequeue, no dead-lettering). The step machine's claim/backoff/dead-letter path is the only retry mechanism left.
 
+**Verified by integration tests** (`tests/test_durability_integration.py`): a worker killed mid-task (claimed, lease never renewed — exactly the state a kill -9 leaves) is recovered by the reconciler and completes on re-execution, with the death visible in the audit trail; a full Redis wipe with five enqueued steps loses none of them; and a rate-limit deferral completes through the same machinery once budget returns.
+
 ---
 
 ## 9. Auditability & Observability

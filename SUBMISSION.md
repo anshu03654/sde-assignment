@@ -48,27 +48,30 @@ Baseline on the unmodified scaffold (commit `e2b83ee`): `docker-compose up -d` w
 
 ```
 Exotel ──POST /session/{sid}/interaction/{iid}/end──▶ FastAPI intake
-              │
               │  ONE Postgres transaction:
-              │    interaction status → ENDED
-              │    INSERT pipeline_steps: analysis, recording   (UNIQUE per interaction+step)
-              │    INSERT audit_events: call_ended
-              │  then best-effort Celery enqueue → 200 to Exotel in milliseconds
+              │    interaction → ENDED · INSERT pipeline_steps (analysis, recording)
+              │    INSERT audit_events: call_ended        [UNIQUE(interaction, step)]
+              │  → 200 to Exotel in ms · Celery enqueue is best-effort after commit
               ▼
-    pipeline_steps  (Postgres — source of truth for all work)
-        ▲                                ▲
-        │ claim / lease / heartbeat      │ re-enqueue: due work, expired leases,
-        │                                │ lost enqueues
-   Celery workers                   reconciler (beat, every 30s)
+    pipeline_steps  (Postgres — source of truth for ALL work)
+        │ claim / lease / heartbeat        ▲ re-enqueue: due or deferred work,
+        ▼                                  │ expired leases, lost enqueues
+   Celery workers ◀────────────────── reconciler (beat 30s)     alerts (beat 30s)
+   queues: postcall_hot │ postcall_cold │ recordings │ signals
         │
-        ├── analysis step:  short gate (<4 turns → no LLM, AC8)
-        │                   → LLM analysis → signals + lead stage (real result only)
-        └── recording step: fetch from Exotel → S3     [runs in PARALLEL to analysis]
+        ├─ analysis:  triage — short gate (skip, AC8) / rules / cheap-LLM fallback → lane
+        │      → rate limiter: atomic acquire (customer reserve → shared pool, lane ceiling)
+        │            denied → status=deferred, scheduled_at=next window   [never a 429]
+        │      → LLM → settle actual tokens → llm_usage (billing) → result
+        │      → signal_deliveries rows created (real result only)
+        ├─ recording:  poll Exotel once per attempt, persisted backoff → S3
+        └─ signals:    deliver lead_stage / crm_push with retry + status
 
-   every state transition ──▶ audit_events + structured log
+   dialler ──GET /admin/dialler/capacity──▶ dispatch_factor 0.0–1.0 (proportional)
+   on-call ──GET /admin/interactions/{id}/audit──▶ full event timeline
+   config  ──PUT /admin/customers/{id}/config──▶ budgets/urgency, live in ≤30s
+   every state transition and error path ──▶ audit_events + structured logs
 ```
-
-Rate limiting, triage lanes, and budget enforcement slot into the analysis step (§4–§6); the diagram grows with those sections.
 
 ### Key design decisions
 
@@ -348,10 +351,24 @@ What changed is behaviour behind the contract:
 
 ## 14. Known Weaknesses
 
-TBD.
+1. **Reads of pre-existing entities are still mocked (A6).** `_load_interaction` returns the seeded demo entities instead of querying the `interactions` table. Every *new* table uses real persistence, so the seam is narrow and visible in one function — but wiring it is the first thing I'd do with the real system.
+2. **The legacy `interactions.conversation_data` column is plaintext.** Encryption covers every copy the new pipeline makes; the original column needs a backfill migration over live customer data plus dashboard read-path changes, which I didn't want to fake against mocked reads.
+3. **The admin router has no auth.** The scaffold has no auth layer to integrate with; in production these endpoints sit behind internal service auth. Until then, budget config and replay are open to anyone who can reach the service.
+4. **Cold-lane starvation is possible in a saturated system.** Hot work can consume 100% of budget indefinitely; a permanently busy platform would keep deferring the same cold calls past the 24h target (A1). There is no aging mechanism that promotes long-deferred work yet (§15).
+5. **Accounting has two documented approximations.** Settles apply the estimate/actual delta to the *current* window, and the shared-pool counter moves by the acquire-time fraction. Both can drift a few percent inside a window; the 10% TPM margin — not these counters — is what protects the hard limit, and the burst test confirms the provider never sees an over-limit request.
+6. **Fixed windows admit boundary bursts.** Up to ~2× the per-minute rate can land in the seconds straddling a window edge; accepted (and margin-absorbed) in exchange for a Lua script simple enough to verify by reading (§13).
+7. **Triage rules are English/Hinglish regexes.** High precision by design, but a new market's phrasing means rule updates — until then everything unfamiliar pays the cheap-LLM classification cost.
+8. **Recovery latency is quantised by the 30s reconciler beat.** A crashed worker's step waits lease-expiry plus up to one beat before resuming; fine for this workload, but a latency-sensitive system would want LISTEN/NOTIFY instead of polling (§15).
 
 ---
 
 ## 15. What I Would Do With More Time
 
-TBD.
+1. **Wire real persistence for `interactions`/`leads`** — replace the mocked loader with actual queries, update `interaction_metadata` transactionally with step completion, and add a versioned results table so a retry can never overwrite history.
+2. **Encrypt the legacy transcript column** — envelope encryption (data keys wrapped by a KMS master key, enabling rotation), a chunked backfill migration, and dashboard decryption at read time. Rotation then also covers the pipeline payloads.
+3. **Cold-lane aging** — a deferral-age ceiling (e.g., deferred > 12h → promote to hot) so saturation degrades to "late" instead of "never", making the A1 24h target enforceable rather than aspirational.
+4. **Auth on the admin surface** — internal service-to-service auth for config/replay, with config changes writing their own audit events (who changed customer X's budget, when).
+5. **Multi-key routing** — per-key token buckets and a router across N provider keys/models; the limiter already isolates state per prefix, so this is mostly wiring plus failover policy.
+6. **Event-driven recovery** — Postgres LISTEN/NOTIFY to wake the reconciler on step insertion/deferral instead of 30s polling, cutting worst-case recovery latency an order of magnitude.
+7. **Real alert sink and dashboards** — ship `alert_fired` events to PagerDuty/Slack, and Grafana over `llm_usage`/`audit_events`/queue depths (the queryable data all exists; it needs panels).
+8. **Chaos testing in CI** — automate what the durability tests do by hand: kill workers and flush Redis under generated load on every merge, asserting the zero-loss invariant continuously.

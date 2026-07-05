@@ -18,13 +18,27 @@ REPO_ROOT = Path(__file__).parent.parent
 @pytest.fixture(scope="session", autouse=True)
 def migrated_database():
     """Tests that touch Postgres assume the schema is at head (Constraint 5:
-    docker-compose up + pytest, nothing else)."""
+    docker-compose up + pytest, nothing else). Pipeline state starts empty so
+    leftovers from previous runs can't pollute reconciler scans."""
     subprocess.run(
         [sys.executable, "-m", "alembic", "upgrade", "head"],
         check=True,
         cwd=REPO_ROOT,
         capture_output=True,
     )
+
+    import asyncio
+    from sqlalchemy import text
+    from src.utils.db import async_session_factory
+
+    async def _clean():
+        async with async_session_factory() as session:
+            await session.execute(
+                text("TRUNCATE pipeline_steps, audit_events, dead_letters, llm_usage")
+            )
+            await session.commit()
+
+    asyncio.run(_clean())
 
 
 @pytest.fixture

@@ -101,6 +101,8 @@ Denial is a **deferral, not a failure**. The step machine moves the step's `sche
 
 Two belt-and-braces paths: if the provider 429s anyway (limits changed upstream), the reservation is released, an `alert`-severity `llm_provider_429` event fires (this should never happen — an alert, not a log line), and the step defers honouring the provider's `Retry-After`. If the LLM call fails for any other reason, the reservation is released too — failed calls don't leak budget.
 
+**Verified under load** (`tests/test_burst_load.py`): a 1,000-call burst — 50 urgent rebookings against 950 bookkeeping calls — runs the full pipeline against a strict mock provider that enforces the real 500 rpm / 90k tpm limits and fails the test on any request a real provider would have 429'd. Result: every urgent call processes, hundreds of cold calls provably defer with schedules and audit events, nothing fails, nothing is lost, and the provider never sees an over-limit request.
+
 ---
 
 ## 5. Per-Customer Token Budgeting

@@ -52,6 +52,18 @@ def reconcile_pipeline_steps():
         loop.close()
 
 
+@celery_app.task(name="evaluate_alerts")
+def evaluate_alerts():
+    from src.services.alerts import alert_evaluator
+
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        return loop.run_until_complete(alert_evaluator.evaluate())
+    finally:
+        loop.close()
+
+
 async def execute_step(step_id: uuid.UUID) -> Optional[str]:
     step = await step_machine.claim(step_id)
     if step is None:

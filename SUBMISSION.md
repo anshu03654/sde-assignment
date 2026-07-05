@@ -173,7 +173,13 @@ Every event carries: `interaction_id` (the correlation ID — mandatory, enforce
 
 ### Alert conditions
 
-Covered with the alerts implementation (Should tier): thresholds on rate-limit utilisation, hot-lane backlog age, dead-letter arrivals, and recording failures.
+An evaluator runs on Celery beat every 30 seconds and fires `alert_fired` audit events (severity `alert`, under a documented zero-UUID system scope) for three conditions:
+
+1. **Rate-limit utilisation ≥ 80%** (tokens or requests, whichever is higher) — the "trending toward the ceiling" early warning, with the full usage snapshot in the event detail. This is the Should-item "alert thresholds tied to rate limit utilisation".
+2. **Hot backlog stalled** — the oldest due, unfinished hot analysis has been waiting ≥ 120 seconds, which is A1's urgent-result target being missed. This catches worker outages, budget starvation, and queue misconfiguration alike, because it measures the outcome (work waiting) rather than any one cause.
+3. **Dead letters arriving** — anything dead-lettered in the last 5 minutes, with a per-source breakdown (`recording` vs `analysis` vs `signal`), which is also how recording failures surface to a human (Constraint 4).
+
+Alerts deduplicate through a Redis arm/re-arm key: a persisting condition fires once per 5-minute window, not every beat — an on-call engineer gets a page, not a pager storm. In production these events feed whatever alerting sink exists (PagerDuty webhook, Slack) by tailing `audit_events` or the identical log stream; the conditions and thresholds live in config, not code.
 
 ---
 

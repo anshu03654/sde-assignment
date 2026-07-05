@@ -23,5 +23,9 @@ celery_app.conf.update(
             "task": "reconcile_pipeline_steps",
             "schedule": settings.RECONCILE_INTERVAL_SECONDS,
         },
+        "evaluate-alerts": {
+            "task": "evaluate_alerts",
+            "schedule": settings.ALERT_INTERVAL_SECONDS,
+        },
     },
 )

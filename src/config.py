@@ -85,5 +85,13 @@ class Settings:
     STEP_ENQUEUE_STALE_SECONDS: int = int(os.getenv("STEP_ENQUEUE_STALE_SECONDS", "300"))
     RECONCILE_INTERVAL_SECONDS: int = int(os.getenv("RECONCILE_INTERVAL_SECONDS", "30"))
 
+    # ── Alerts ────────────────────────────────────────────────────────────────
+    # Hot backlog threshold tracks A1's ~2 minute urgent-result target.
+    ALERT_UTILISATION_THRESHOLD: float = float(os.getenv("ALERT_UTILISATION_THRESHOLD", "0.8"))
+    ALERT_HOT_BACKLOG_AGE_SECONDS: int = int(os.getenv("ALERT_HOT_BACKLOG_AGE_SECONDS", "120"))
+    ALERT_DEAD_LETTER_WINDOW_SECONDS: int = 300
+    ALERT_REPEAT_SECONDS: int = int(os.getenv("ALERT_REPEAT_SECONDS", "300"))
+    ALERT_INTERVAL_SECONDS: int = int(os.getenv("ALERT_INTERVAL_SECONDS", "30"))
+
 
 settings = Settings()

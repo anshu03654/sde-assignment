@@ -41,7 +41,7 @@ def migrated_database():
     async def _clean():
         async with async_session_factory() as session:
             await session.execute(
-                text("TRUNCATE pipeline_steps, audit_events, dead_letters, llm_usage")
+                text("TRUNCATE pipeline_steps, audit_events, dead_letters, llm_usage, signal_deliveries")
             )
             await session.commit()
 

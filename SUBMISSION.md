@@ -159,6 +159,8 @@ The model is **reserved slice + shared pool**, using the README's own numbers: t
 
 This replaces both halves of the fragile pair, and both are now deleted: the legacy Celery task with its uncoordinated `self.retry()` (able to double-process against the Redis retry queue), and `retry_queue.py` itself (same Redis as the thing it backed up, non-atomic dequeue, no dead-lettering). The step machine's claim/backoff/dead-letter path is the only retry mechanism left.
 
+**Downstream actions get the same treatment.** Each signal (lead-stage update, CRM push) becomes a `signal_deliveries` row created after analysis, claimed atomically, delivered with exponential-backoff retry and status tracking, dead-lettered with an alert when exhausted, and swept by the same reconciler if its message is lost. The scaffold's `asyncio.create_task` fire-and-forget — no record, no retry, gone on restart — is deleted. A CRM outage now means delayed pushes with a visible retry trail, not silently missing ones.
+
 **Verified by integration tests** (`tests/test_durability_integration.py`): a worker killed mid-task (claimed, lease never renewed — exactly the state a kill -9 leaves) is recovered by the reconciler and completes on re-execution, with the death visible in the audit trail; a full Redis wipe with five enqueued steps loses none of them; and a rate-limit deferral completes through the same machinery once budget returns.
 
 ---
@@ -276,7 +278,27 @@ CREATE INDEX ix_llm_usage_interaction ON llm_usage (interaction_id);
 
 **`customer_config`** — the budget guarantee (`reserved_tpm`, §5) and which dispositions are urgent for this customer (`hot_dispositions`, §6), changeable at runtime with no deploy. **`llm_usage`** — one row per LLM call for billing attribution (Constraint 3), indexed for per-customer time-range sums and per-interaction lookups.
 
-The remaining tier adds `signal_deliveries` here when it lands.
+```sql
+CREATE TABLE signal_deliveries (
+    id             uuid PRIMARY KEY,
+    interaction_id uuid NOT NULL,
+    customer_id    uuid,
+    signal_type    varchar(30) NOT NULL,
+    status         varchar(15) NOT NULL DEFAULT 'pending',
+    attempt        integer NOT NULL DEFAULT 0,
+    max_attempts   integer NOT NULL DEFAULT 5,
+    scheduled_at   timestamptz NOT NULL DEFAULT now(),
+    payload        jsonb NOT NULL DEFAULT '{}',
+    last_error     text,
+    delivered_at   timestamptz,
+    created_at     timestamptz NOT NULL DEFAULT now(),
+    updated_at     timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX ix_signal_deliveries_due ON signal_deliveries (status, scheduled_at);
+CREATE INDEX ix_signal_deliveries_interaction ON signal_deliveries (interaction_id);
+```
+
+**`signal_deliveries`** — durable downstream actions (§8): every CRM push and lead-stage update is a tracked row with retry state, so a downstream outage delays deliveries visibly instead of losing them silently.
 
 ---
 

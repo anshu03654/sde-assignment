@@ -124,10 +124,8 @@ def test_no_signals_fire_from_intake():
     fake_task = MagicMock(id="task-3")
 
     with patch("src.api.endpoints.process_pipeline_step.apply_async", return_value=fake_task):
-        with patch("src.services.signal_jobs.trigger_signal_jobs") as signals:
-            with patch("src.services.signal_jobs.update_lead_stage") as lead:
-                with TestClient(app) as client:
-                    _post_end(client, interaction_id)
+        with patch("src.services.signal_jobs.signal_dispatcher.create") as create:
+            with TestClient(app) as client:
+                _post_end(client, interaction_id)
 
-    signals.assert_not_called()
-    lead.assert_not_called()
+    create.assert_not_called()

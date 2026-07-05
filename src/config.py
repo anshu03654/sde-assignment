@@ -75,6 +75,7 @@ class Settings:
     CELERY_QUEUE_HOT: str = "postcall_hot"
     CELERY_QUEUE_COLD: str = "postcall_cold"
     CELERY_QUEUE_RECORDINGS: str = "recordings"
+    CELERY_QUEUE_SIGNALS: str = "signals"
 
     # ── Durable pipeline steps ────────────────────────────────────────────────
     # A running step holds a lease; if the worker dies, the lease expires and

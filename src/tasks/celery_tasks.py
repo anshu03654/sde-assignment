@@ -21,7 +21,7 @@ from src.services.post_call_processor import PostCallProcessor, PostCallContext
 from src.services.rate_limiter import rate_limiter
 from src.services import triage
 from src.services.recording import RecordingFetchError, RecordingNotReady, fetch_recording_url, upload_to_s3
-from src.services.signal_jobs import trigger_signal_jobs, update_lead_stage
+from src.services.signal_jobs import signal_dispatcher
 from src.services.metrics import metrics_tracker
 from src.models import PipelineStep, StepName
 
@@ -49,6 +49,16 @@ def reconcile_pipeline_steps():
     asyncio.set_event_loop(loop)
     try:
         return loop.run_until_complete(reconcile())
+    finally:
+        loop.close()
+
+
+@celery_app.task(name="deliver_signal", acks_late=True)
+def deliver_signal(delivery_id: str):
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        return loop.run_until_complete(signal_dispatcher.deliver(uuid.UUID(delivery_id)))
     finally:
         loop.close()
 
@@ -213,25 +223,28 @@ async def _run_analysis(step: PipelineStep, payload: dict) -> dict:
 async def _dispatch_downstream(step: PipelineStep, payload: dict, *,
                                call_stage: str, analysis_result: dict) -> None:
     # Downstream actions fire only after analysis, with the real result in
-    # hand — never before it exists. Durable delivery arrives with
-    # signal_deliveries (nice-to-have tier).
-    try:
-        await trigger_signal_jobs(
-            interaction_id=str(step.interaction_id),
-            session_id=payload.get("session_id", ""),
-            campaign_id=str(step.campaign_id),
-            analysis_result=analysis_result,
-        )
-    except Exception as e:
-        logger.warning("signal_jobs_failed", extra={"interaction_id": str(step.interaction_id), "error": str(e)})
-    try:
-        await update_lead_stage(
-            lead_id=payload.get("lead_id", ""),
-            interaction_id=str(step.interaction_id),
-            call_stage=call_stage,
-        )
-    except Exception as e:
-        logger.warning("lead_stage_update_failed", extra={"interaction_id": str(step.interaction_id), "error": str(e)})
+    # hand — and each one is a durable signal_deliveries row with retry, not
+    # a fire-and-forget coroutine.
+    deliveries = await signal_dispatcher.create(
+        interaction_id=step.interaction_id,
+        customer_id=step.customer_id,
+        signals=[
+            {"signal_type": "lead_stage",
+             "payload": {"call_stage": call_stage, "lead_id": payload.get("lead_id", "")}},
+            {"signal_type": "crm_push",
+             "payload": {"call_stage": call_stage, "analysis_result": analysis_result,
+                         "campaign_id": str(step.campaign_id)}},
+        ],
+    )
+    for delivery in deliveries:
+        try:
+            deliver_signal.apply_async(
+                args=[str(delivery.id)], queue=settings.CELERY_QUEUE_SIGNALS
+            )
+        except Exception as e:
+            # rows are pending; the reconciler will enqueue them
+            logger.warning("signal_enqueue_failed", extra={
+                "interaction_id": str(step.interaction_id), "error": str(e)})
 
 
 async def _run_recording(step: PipelineStep, payload: dict) -> dict:
@@ -300,6 +313,13 @@ async def reconcile() -> int:
         )
         await step_machine.mark_enqueued(step.id, task.id)
         recovered += 1
+
+    for delivery in await signal_dispatcher.find_due():
+        deliver_signal.apply_async(
+            args=[str(delivery.id)], queue=settings.CELERY_QUEUE_SIGNALS
+        )
+        recovered += 1
+
     if recovered:
         logger.info("reconciler_recovered_steps", extra={"count": recovered})
     return recovered

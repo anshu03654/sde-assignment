@@ -35,17 +35,158 @@ WHY DOES RECORDING BLOCK ANALYSIS?
 
 import asyncio
 import logging
+import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
+from src.config import settings
 from src.tasks.celery_app import celery_app
+from src.services.pipeline_steps import step_machine
 from src.services.post_call_processor import PostCallProcessor, PostCallContext
 from src.services.recording import fetch_and_upload_recording
 from src.services.signal_jobs import trigger_signal_jobs, update_lead_stage
 from src.services.retry_queue import retry_queue
 from src.services.metrics import metrics_tracker
+from src.models import PipelineStep, StepName
 
 logger = logging.getLogger(__name__)
+
+
+# ── Durable step execution ────────────────────────────────────────────────────
+# One Celery task per pipeline_steps row. The row is the source of truth;
+# this task is just the executor. Claim → run → succeed/fail; every outcome
+# lands back in Postgres, so a lost or duplicated Celery message is harmless.
+
+@celery_app.task(name="process_pipeline_step", acks_late=True)
+def process_pipeline_step(step_id: str):
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        loop.run_until_complete(execute_step(uuid.UUID(step_id)))
+    finally:
+        loop.close()
+
+
+@celery_app.task(name="reconcile_pipeline_steps")
+def reconcile_pipeline_steps():
+    loop = asyncio.new_event_loop()
+    asyncio.set_event_loop(loop)
+    try:
+        return loop.run_until_complete(reconcile())
+    finally:
+        loop.close()
+
+
+async def execute_step(step_id: uuid.UUID) -> Optional[str]:
+    step = await step_machine.claim(step_id)
+    if step is None:
+        return None  # duplicate delivery, not due, or already done
+
+    try:
+        async with _lease_heartbeat(step.id):
+            if step.step == StepName.ANALYSIS.value:
+                detail = await _run_analysis(step)
+            elif step.step == StepName.RECORDING.value:
+                detail = await _run_recording(step)
+            else:
+                raise ValueError(f"unknown step type: {step.step}")
+    except Exception as e:
+        logger.exception(
+            "step_execution_failed",
+            extra={"interaction_id": str(step.interaction_id), "step": step.step, "error": str(e)},
+        )
+        return await step_machine.fail(step.id, str(e))
+
+    await step_machine.succeed(step.id, detail=detail)
+    return "succeeded"
+
+
+async def _run_analysis(step: PipelineStep) -> dict:
+    payload = step.payload
+    ctx = PostCallContext(
+        interaction_id=str(step.interaction_id),
+        session_id=payload.get("session_id", ""),
+        lead_id=payload.get("lead_id", ""),
+        campaign_id=str(step.campaign_id),
+        customer_id=str(step.customer_id),
+        agent_id=payload.get("agent_id", ""),
+        call_sid=payload.get("call_sid") or "",
+        transcript_text=payload.get("transcript_text", ""),
+        conversation_data=payload.get("conversation_data", {}),
+        additional_data=payload.get("additional_data", {}),
+        ended_at=datetime.fromisoformat(payload["ended_at"]),
+        exotel_account_id=payload.get("exotel_account_id"),
+    )
+
+    await metrics_tracker.track_processing_started(str(step.interaction_id))
+    processor = PostCallProcessor()
+    result = await processor.process_post_call(ctx, single_prompt=True)
+    await metrics_tracker.track_processing_completed(
+        str(step.interaction_id), result.tokens_used, result.latency_ms
+    )
+
+    # Downstream actions fire only now, with the real analysis in hand —
+    # never before it exists. Durable delivery arrives with signal_deliveries.
+    try:
+        await trigger_signal_jobs(
+            interaction_id=str(step.interaction_id),
+            session_id=payload.get("session_id", ""),
+            campaign_id=str(step.campaign_id),
+            analysis_result=result.raw_response,
+        )
+    except Exception as e:
+        logger.warning("signal_jobs_failed", extra={"interaction_id": str(step.interaction_id), "error": str(e)})
+    try:
+        await update_lead_stage(
+            lead_id=payload.get("lead_id", ""),
+            interaction_id=str(step.interaction_id),
+            call_stage=result.call_stage,
+        )
+    except Exception as e:
+        logger.warning("lead_stage_update_failed", extra={"interaction_id": str(step.interaction_id), "error": str(e)})
+
+    return {"call_stage": result.call_stage, "tokens_used": result.tokens_used}
+
+
+async def _run_recording(step: PipelineStep) -> dict:
+    payload = step.payload
+    s3_key = await fetch_and_upload_recording(
+        interaction_id=str(step.interaction_id),
+        call_sid=payload.get("call_sid") or "",
+        exotel_account_id=payload.get("exotel_account_id") or "",
+    )
+    return {"s3_key": s3_key}
+
+
+async def reconcile() -> int:
+    """Re-enqueue work that fell through: due pending/deferred steps, expired
+    leases (crashed workers), and enqueues Celery lost. Runs on beat."""
+    recovered = 0
+    for step in await step_machine.find_recoverable():
+        if step.lease_expires_at is not None:
+            if not await step_machine.release_expired_lease(step.id):
+                continue  # heartbeat raced us; worker is alive
+        task = process_pipeline_step.apply_async(args=[str(step.id)])
+        await step_machine.mark_enqueued(step.id, task.id)
+        recovered += 1
+    if recovered:
+        logger.info("reconciler_recovered_steps", extra={"count": recovered})
+    return recovered
+
+
+@asynccontextmanager
+async def _lease_heartbeat(step_id: uuid.UUID):
+    async def beat():
+        while True:
+            await asyncio.sleep(settings.STEP_LEASE_SECONDS / 3)
+            await step_machine.heartbeat(step_id)
+
+    task = asyncio.get_event_loop().create_task(beat())
+    try:
+        yield
+    finally:
+        task.cancel()
 
 
 @celery_app.task(

@@ -97,7 +97,9 @@ TBD.
 
 **Postgres is the source of truth for work; Celery and Redis are just transport.** Every unit of post-call work is a row in `pipeline_steps` with a status machine: `pending → enqueued → running → succeeded`, plus `deferred` (pushed to the future by rate limiting) and `dead` (attempts exhausted). The row is created in the same transaction that marks the call ended, before anything touches Celery. If Redis loses the message, the row still says the work exists — nothing is ever only in memory.
 
-**Claims and leases handle crashes.** A worker claims a step with a single atomic UPDATE that flips it to `running`, increments the attempt counter, and takes a 120-second lease, renewed by heartbeat while the step runs. The claim only succeeds if the step is claimable and due, so a duplicate Celery delivery — which Celery explicitly allows — claims zero rows and exits. If the worker dies mid-step, it stops heartbeating, the lease expires, and the reconciler (next commit) puts the step back in play. Kill -9, OOM, redeploy: same path, no special cases.
+**Claims and leases handle crashes.** A worker claims a step with a single atomic UPDATE that flips it to `running`, increments the attempt counter, and takes a 120-second lease, renewed by heartbeat while the step runs. The claim only succeeds if the step is claimable and due, so a duplicate Celery delivery — which Celery explicitly allows — claims zero rows and exits. If the worker dies mid-step, it stops heartbeating, the lease expires, and the reconciler puts the step back in play. Kill -9, OOM, redeploy: same path, no special cases.
+
+**The reconciler is the single recovery path.** A Celery beat task runs every 30 seconds and re-enqueues three kinds of fallen-through work: pending or deferred steps whose time has come, running steps with expired leases (crashed workers — with a race guard so a live heartbeat wins), and steps stuck in `enqueued` for 5+ minutes (Celery lost the message). Worst-case recovery lag is one beat interval. Because claiming is atomic and idempotent, the reconciler can safely over-enqueue: a duplicate message claims nothing.
 
 **Failures back off exponentially and are never dropped.** A failed attempt reschedules the step at 30s doubling per attempt, capped at 15 minutes — not the scaffold's fixed 60s regardless of cause. After 6 attempts the step goes to `dead` and its full payload is copied to `dead_letters`, so a permanently failing interaction can be replayed after the underlying cause is fixed, instead of being reconstructed from log archaeology. Going dead fires an `alert`-severity audit event. A rate-limit deferral is deliberately not a failure: it consumes no attempt and doesn't back off — it just moves `scheduled_at` to when budget exists.
 
@@ -206,6 +208,7 @@ TBD.
 |--------|---------------|--------------------------------------|
 | Audit trail in logs only (no table) | Zero schema cost, log aggregators can search | Logs rotate and aren't transactional. The 3-days-later debugging requirement needs an indexed, permanent record. Chose both: same fields to logs and to `audit_events`. |
 | Pooled async DB engine (scaffold default) | Fewer connection handshakes | asyncpg pool connections bind to one event loop; this app creates a loop per Celery task, so pooling breaks across loops (latent scaffold bug, exposed by the audit tests). Chose `NullPool`; real pooling belongs to pgbouncer at the infra layer. |
+| Module-level async Redis client (scaffold default) | Simple import-and-use | Same loop-binding bug as the DB engine: breaks from the second Celery task per worker process. Chose a loop-local wrapper that recreates the client when the loop changes. |
 
 ---
 

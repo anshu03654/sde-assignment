@@ -18,4 +18,10 @@ celery_app.conf.update(
     task_acks_late=True,
     worker_prefetch_multiplier=1,
     task_default_queue=settings.POSTCALL_CELERY_QUEUE,
+    beat_schedule={
+        "reconcile-pipeline-steps": {
+            "task": "reconcile_pipeline_steps",
+            "schedule": settings.RECONCILE_INTERVAL_SECONDS,
+        },
+    },
 )

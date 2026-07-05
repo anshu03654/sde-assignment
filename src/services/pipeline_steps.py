@@ -206,6 +206,78 @@ class StepStateMachine:
             await session.commit()
             return "retry_scheduled"
 
+    async def mark_enqueued(self, step_id: uuid.UUID, celery_task_id: str) -> None:
+        async with async_session_factory() as session:
+            await session.execute(
+                update(PipelineStep)
+                .where(PipelineStep.id == step_id, PipelineStep.status.in_(CLAIMABLE))
+                .values(status=StepStatus.ENQUEUED.value, celery_task_id=celery_task_id, updated_at=_now())
+            )
+            await session.commit()
+
+    async def find_recoverable(self, limit: int = 500) -> list[PipelineStep]:
+        """Steps the reconciler must (re-)enqueue: due pending/deferred work,
+        expired leases (crashed workers), and enqueues Celery lost."""
+        now = _now()
+        stale = now - timedelta(seconds=settings.STEP_ENQUEUE_STALE_SECONDS)
+        async with async_session_factory() as session:
+            rows = (
+                await session.execute(
+                    select(PipelineStep)
+                    .where(
+                        (
+                            PipelineStep.status.in_(
+                                (StepStatus.PENDING.value, StepStatus.DEFERRED.value)
+                            )
+                            & (PipelineStep.scheduled_at <= now)
+                        )
+                        | (
+                            (PipelineStep.status == StepStatus.RUNNING.value)
+                            & (PipelineStep.lease_expires_at < now)
+                        )
+                        | (
+                            (PipelineStep.status == StepStatus.ENQUEUED.value)
+                            & (PipelineStep.updated_at < stale)
+                        )
+                    )
+                    .order_by(PipelineStep.scheduled_at)
+                    .limit(limit)
+                )
+            ).scalars().all()
+            return list(rows)
+
+    async def release_expired_lease(self, step_id: uuid.UUID) -> bool:
+        """Put a crashed worker's step back in play. Returns False if the
+        lease turned out to be alive (raced with a heartbeat)."""
+        now = _now()
+        async with async_session_factory() as session:
+            result = await session.execute(
+                update(PipelineStep)
+                .where(
+                    PipelineStep.id == step_id,
+                    PipelineStep.status == StepStatus.RUNNING.value,
+                    PipelineStep.lease_expires_at < now,
+                )
+                .values(status=StepStatus.PENDING.value, lease_expires_at=None, updated_at=now)
+                .returning(PipelineStep.interaction_id, PipelineStep.customer_id, PipelineStep.campaign_id, PipelineStep.step)
+            )
+            row = result.one_or_none()
+            if row is None:
+                await session.commit()
+                return False
+            await audit_logger.emit(
+                interaction_id=row.interaction_id,
+                customer_id=row.customer_id,
+                campaign_id=row.campaign_id,
+                step=row.step,
+                event_type="step_lease_expired",
+                severity=SEVERITY_WARNING,
+                detail={"recovered_by": "reconciler"},
+                session=session,
+            )
+            await session.commit()
+            return True
+
     async def get(self, step_id: uuid.UUID) -> Optional[PipelineStep]:
         async with async_session_factory() as session:
             return (

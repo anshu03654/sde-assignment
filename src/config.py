@@ -66,6 +66,10 @@ class Settings:
     STEP_MAX_ATTEMPTS: int = int(os.getenv("STEP_MAX_ATTEMPTS", "6"))
     STEP_BACKOFF_BASE_SECONDS: int = 30
     STEP_BACKOFF_CAP_SECONDS: int = 900
+    # An 'enqueued' step older than this with no claim means Celery lost the
+    # message; the reconciler re-enqueues it.
+    STEP_ENQUEUE_STALE_SECONDS: int = int(os.getenv("STEP_ENQUEUE_STALE_SECONDS", "300"))
+    RECONCILE_INTERVAL_SECONDS: int = int(os.getenv("RECONCILE_INTERVAL_SECONDS", "30"))
 
 
 settings = Settings()

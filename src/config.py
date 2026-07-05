@@ -35,10 +35,9 @@ class Settings:
     LLM_AVG_TOKENS_PER_CALL: int = int(os.getenv("LLM_AVG_TOKENS_PER_CALL", "1500"))
 
     # ── Recording ─────────────────────────────────────────────────────────────
-    # Why 45 seconds? Someone measured the average Exotel delivery time once,
-    # added a buffer, and hardcoded it. That was on a quiet Friday afternoon.
-    # Under load the delivery window is 10s–120s with no guarantee.
-    RECORDING_WAIT_SECONDS: int = 45
+    # Recording retries ride the step machine's backoff (STEP_BACKOFF_*):
+    # polls at ~30s/90s/210s/450s/930s after intake cover Exotel's 10-120s
+    # delivery window with margin. No fixed wait.
     S3_BUCKET: str = os.getenv("S3_BUCKET", "voicebot-recordings")
 
     # ── Circuit breaker ───────────────────────────────────────────────────────

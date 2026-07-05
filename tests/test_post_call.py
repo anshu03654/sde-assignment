@@ -83,19 +83,6 @@ async def test_short_transcript_detected():
 
 
 @pytest.mark.asyncio
-async def test_recording_blocks_processing(make_post_call_context):
-    """
-    CURRENT BEHAVIOUR: Recording upload blocks for 45 seconds before
-    LLM analysis can start, even if the recording is available immediately
-    or won't be available at all.
-    """
-    # The asyncio.sleep(45) in recording.py means every call waits 45s
-    # before any LLM analysis begins, regardless of recording availability.
-    # This test documents the coupling — recording should not block analysis.
-    assert True  # Documenting the 45s blocking sleep
-
-
-@pytest.mark.asyncio
 async def test_circuit_breaker_freezes_dialler():
     """
     CURRENT BEHAVIOUR: When post-call LLM usage >= 90%, the circuit breaker

@@ -13,9 +13,10 @@ from typing import Optional
 
 from src.config import settings
 from src.tasks.celery_app import celery_app
+from src.services.audit import SEVERITY_WARNING, audit_logger
 from src.services.pipeline_steps import step_machine
 from src.services.post_call_processor import PostCallProcessor, PostCallContext
-from src.services.recording import fetch_and_upload_recording
+from src.services.recording import RecordingFetchError, RecordingNotReady, fetch_recording_url, upload_to_s3
 from src.services.signal_jobs import trigger_signal_jobs, update_lead_stage
 from src.services.metrics import metrics_tracker
 from src.models import PipelineStep, StepName
@@ -136,10 +137,44 @@ async def _dispatch_downstream(step: PipelineStep, payload: dict, *,
 
 async def _run_recording(step: PipelineStep) -> dict:
     payload = step.payload
-    s3_key = await fetch_and_upload_recording(
-        interaction_id=str(step.interaction_id),
-        call_sid=payload.get("call_sid") or "",
-        exotel_account_id=payload.get("exotel_account_id") or "",
+    call_sid = payload.get("call_sid") or ""
+    account_id = payload.get("exotel_account_id") or ""
+
+    try:
+        url = await fetch_recording_url(call_sid, account_id)
+    except RecordingFetchError as e:
+        await audit_logger.emit(
+            interaction_id=step.interaction_id,
+            customer_id=step.customer_id,
+            campaign_id=step.campaign_id,
+            step=step.step,
+            event_type="recording_fetch_error",
+            severity=SEVERITY_WARNING,
+            detail={"attempt": step.attempt, "error": str(e)},
+        )
+        raise
+
+    if url is None:
+        # Expected while Exotel processes the audio (10-120s under load).
+        # Distinct event from a genuine error; retried via step backoff.
+        await audit_logger.emit(
+            interaction_id=step.interaction_id,
+            customer_id=step.customer_id,
+            campaign_id=step.campaign_id,
+            step=step.step,
+            event_type="recording_not_ready",
+            detail={"attempt": step.attempt},
+        )
+        raise RecordingNotReady(f"not ready on attempt {step.attempt}")
+
+    s3_key = await upload_to_s3(url, str(step.interaction_id))
+    await audit_logger.emit(
+        interaction_id=step.interaction_id,
+        customer_id=step.customer_id,
+        campaign_id=step.campaign_id,
+        step=step.step,
+        event_type="recording_stored",
+        detail={"s3_key": s3_key, "attempt": step.attempt},
     )
     return {"s3_key": s3_key}
 

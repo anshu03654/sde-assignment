@@ -113,7 +113,13 @@ TBD.
 
 ## 7. Recording Pipeline
 
-TBD.
+**One poll per step execution; retries ride the step machine's persisted backoff.** The recording step asks Exotel once: 200 means upload to S3 and succeed, 404 means "not ready yet" and the step reschedules itself through the normal backoff path. With intake at t=0, polls land at roughly 30s, 90s, 210s, 450s and 930s — Exotel's real delivery window is 10–120s under load, so the schedule covers it with a wide margin and stops wasting time the moment the file is ready. Nothing sleeps: between polls the step is a `pending` row and the worker slot is free.
+
+**Every outcome is a distinct, attributable event.** "Not ready yet" (`recording_not_ready`, info — expected during the delivery window) is deliberately a different event from a genuine failure (`recording_fetch_error`, warning — network error or an unexpected status). The scaffold collapsed both into the same silent `None`. If all attempts exhaust, the step dead-letters with its payload and fires an `alert`-severity `step_dead` event — a recording that never arrives is a parked, replayable, alerted incident, not a silent skip (Constraint 4). Success writes `recording_stored` with the S3 key.
+
+**What the on-call engineer sees** for "why is there no recording for interaction X": the audit trail shows every poll attempt with its timestamp, then either `recording_stored`, or the dead-letter alert with the full attempt history. The scaffold's answer to the same question was a DEBUG-level log line that production never captured.
+
+**Why single-poll-per-execution instead of an in-process retry loop:** a loop holding the worker for up to ~15 minutes would pin a slot per in-flight recording and lose its position on a crash. As a persisted step, polling survives restarts (AC3 applies to recordings too, for free) and the same reconciler, backoff, and dead-letter machinery covers it — no recording-specific infrastructure. The trade-off: retry timing is quantised by the reconciler's 30s beat, which is irrelevant against a 10–120s delivery window. Recording runs fully parallel to analysis; the LLM never waits for audio.
 
 ---
 

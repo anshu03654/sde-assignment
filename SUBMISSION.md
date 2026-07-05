@@ -104,10 +104,17 @@ Two belt-and-braces paths: if the provider 429s anyway (limits changed upstream)
 
 ## 5. Per-Customer Token Budgeting
 
-- How do you allocate capacity across customers? TBD.
-- What guarantees does a customer with a pre-allocated budget receive? TBD.
-- What happens when a customer exceeds their budget? TBD.
-- What happens to unallocated headroom? TBD.
+The model is **reserved slice + shared pool**, using the README's own numbers: total capacity 100 tokens/min, Customer A pre-allocates 20.
+
+**How capacity is allocated.** Each customer may hold a `reserved_tpm` in `customer_config` (a paid guarantee; the sum of all reservations can never exceed capacity — enforced at configuration time, assumption A4). Everything not reserved forms the shared pool: with A's 20 reserved, the pool is 80. Every acquire splits reserved-first: A's first 20 tokens each minute draw from its reservation, anything beyond draws from the shared pool. The split happens inside the same atomic Lua script as the global limit check, so fairness can't be raced away.
+
+**What the guarantee means.** A's 20 tokens/min are structurally untouchable: other customers only ever draw from the shared pool, which excludes all reservations by construction. Even if B floods the system all minute, A's next call inside its reservation is admitted. That's the difference between a guarantee and a priority — A doesn't win a race, there is no race.
+
+**Exceeding the budget degrades softly.** When A spends past 20, it isn't cut off — it competes in the shared pool like any unreserved customer. If the pool is empty, A's request is denied with reason `customer_budget_exhausted` and the step defers to the next window; B's reserved calls still go through (that asymmetry is AC2, and the unit test exhausts A completely and proves B is untouched). No hard cutoff, no error to the customer — just deferral of their over-quota traffic.
+
+**Unallocated headroom is work-conserving, reservations are not.** The shared pool (capacity minus all reservations) is first-come-first-served — headroom nobody paid for goes to whoever needs it. An *idle reservation*, however, stays idle: A paid for guaranteed latency, and lending A's slice out would mean sometimes not having it back in time. That's a deliberate trade: strict guarantees over maximum utilisation, and the 10% TPM margin already keeps us under the hard limit anyway.
+
+**Attribution.** Every acquire/settle also writes an `llm_usage` row — interaction, customer, campaign, purpose (full analysis vs triage), estimated vs actual tokens, latency. "How many tokens did Customer X use this hour" is one indexed SUM; billing and 429-forensics come from the same table (Constraint 3).
 
 ---
 
@@ -222,7 +229,35 @@ CREATE TABLE dead_letters (
 );
 ```
 
-Later tiers add their tables here as they land (customer_config, llm_usage, signal_deliveries).
+```sql
+CREATE TABLE customer_config (
+    customer_id      uuid PRIMARY KEY,
+    reserved_tpm     integer NOT NULL DEFAULT 0,
+    hot_dispositions jsonb NOT NULL DEFAULT '["rebook_confirmed", "demo_booked", "escalation_needed"]',
+    config           jsonb NOT NULL DEFAULT '{}',
+    updated_at       timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE llm_usage (
+    id               bigserial PRIMARY KEY,
+    interaction_id   uuid NOT NULL,
+    customer_id      uuid NOT NULL,
+    campaign_id      uuid NOT NULL,
+    purpose          varchar(20) NOT NULL,
+    provider         varchar(50),
+    model            varchar(100),
+    tokens_estimated integer,
+    tokens_used      integer NOT NULL,
+    latency_ms       double precision,
+    created_at       timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX ix_llm_usage_customer_created ON llm_usage (customer_id, created_at);
+CREATE INDEX ix_llm_usage_interaction ON llm_usage (interaction_id);
+```
+
+**`customer_config`** — the budget guarantee (`reserved_tpm`, §5) and which dispositions are urgent for this customer (`hot_dispositions`, §6), changeable at runtime with no deploy. **`llm_usage`** — one row per LLM call for billing attribution (Constraint 3), indexed for per-customer time-range sums and per-interaction lookups.
+
+The remaining tier adds `signal_deliveries` here when it lands.
 
 ---
 

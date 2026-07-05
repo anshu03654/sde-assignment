@@ -69,6 +69,19 @@ async def test_analysis_step_executes_and_succeeds():
         ).scalars().all()
     assert events == ["step_claimed", "llm_completed", "step_succeeded"]
 
+    # Constraint 3: the call's spend is attributed in llm_usage
+    from src.models import LLMUsage
+    async with async_session_factory() as session:
+        usage = (
+            await session.execute(
+                select(LLMUsage).where(LLMUsage.interaction_id == step.interaction_id)
+            )
+        ).scalars().one()
+    assert usage.purpose == "analysis"
+    assert usage.customer_id == step.customer_id
+    assert usage.tokens_used > 0
+    assert usage.tokens_estimated > 0
+
 
 @pytest.mark.asyncio
 async def test_duplicate_delivery_is_noop():

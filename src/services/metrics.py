@@ -23,12 +23,52 @@ infrastructure change — just a few more Redis writes in track_processing_compl
 import logging
 import time
 
+from src.config import settings
 from src.utils.redis_client import redis_client
 
 logger = logging.getLogger(__name__)
 
 
 class PostCallMetricsTracker:
+
+    async def record_llm_usage(
+        self,
+        *,
+        interaction_id,
+        customer_id,
+        campaign_id,
+        purpose: str,
+        tokens_estimated: int,
+        tokens_used: int,
+        latency_ms: float,
+    ) -> None:
+        """Persist one llm_usage row: every token attributable to a customer,
+        campaign, and interaction (Constraint 3). Failure never blocks the
+        pipeline - the audit log still carries the token counts."""
+        from src.models import LLMUsage
+        from src.utils.db import async_session_factory
+
+        try:
+            async with async_session_factory() as session:
+                session.add(
+                    LLMUsage(
+                        interaction_id=interaction_id,
+                        customer_id=customer_id,
+                        campaign_id=campaign_id,
+                        purpose=purpose,
+                        provider=settings.LLM_PROVIDER,
+                        model=settings.LLM_MODEL,
+                        tokens_estimated=tokens_estimated,
+                        tokens_used=tokens_used,
+                        latency_ms=latency_ms,
+                    )
+                )
+                await session.commit()
+        except Exception as e:
+            logger.error(
+                "llm_usage_persist_failed",
+                extra={"interaction_id": str(interaction_id), "error": str(e)},
+            )
 
     async def track_processing_started(self, interaction_id: str) -> None:
         """Record the wall-clock start time for an interaction's processing."""

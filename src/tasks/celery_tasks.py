@@ -108,7 +108,8 @@ async def _run_analysis(step: PipelineStep) -> dict:
     # deferral, not a failure: the step re-runs when the window has budget.
     estimate = len(ctx.transcript_text) // 4 + settings.LLM_COMPLETION_TOKEN_ALLOWANCE
     lane = step.lane or "hot"
-    decision = await rate_limiter.acquire(estimate, lane=lane)
+    customer_id = str(step.customer_id)
+    decision = await rate_limiter.acquire(customer_id, estimate, lane=lane)
     if not decision.allowed:
         retry_at = datetime.now(timezone.utc) + timedelta(seconds=decision.retry_after)
         await audit_logger.emit(
@@ -132,7 +133,7 @@ async def _run_analysis(step: PipelineStep) -> dict:
         # Shouldn't happen with admission control; if the provider 429s
         # anyway (limit changed upstream?), release the reservation, alert,
         # and honour their Retry-After. Never surfaces as an unhandled error.
-        await rate_limiter.settle(estimate, 0)
+        await rate_limiter.settle(decision, customer_id, 0)
         await audit_logger.emit(
             interaction_id=step.interaction_id,
             customer_id=step.customer_id,
@@ -147,10 +148,19 @@ async def _run_analysis(step: PipelineStep) -> dict:
             "provider_429",
         )
     except Exception:
-        await rate_limiter.settle(estimate, 0)  # failed call spent nothing
+        await rate_limiter.settle(decision, customer_id, 0)  # failed call spent nothing
         raise
 
-    await rate_limiter.settle(estimate, result.tokens_used)
+    await rate_limiter.settle(decision, customer_id, result.tokens_used)
+    await metrics_tracker.record_llm_usage(
+        interaction_id=step.interaction_id,
+        customer_id=step.customer_id,
+        campaign_id=step.campaign_id,
+        purpose="analysis",
+        tokens_estimated=estimate,
+        tokens_used=result.tokens_used,
+        latency_ms=result.latency_ms,
+    )
     await audit_logger.emit(
         interaction_id=step.interaction_id,
         customer_id=step.customer_id,

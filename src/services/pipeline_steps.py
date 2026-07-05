@@ -16,6 +16,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.config import settings
 from src.models import DeadLetter, PipelineStep, StepStatus
 from src.services.audit import SEVERITY_ALERT, SEVERITY_WARNING, audit_logger
+from src.services.crypto import encrypt_payload
 from src.utils.db import async_session_factory
 
 logger = logging.getLogger(__name__)
@@ -50,7 +51,10 @@ class StepStateMachine:
         payload: dict,
     ) -> list[PipelineStep]:
         """Insert one row per step inside the caller's transaction.
-        Idempotent: a webhook retry hits the unique constraint and inserts nothing."""
+        Idempotent: a webhook retry hits the unique constraint and inserts
+        nothing. Transcript fields are encrypted at rest (A8); dead letters
+        copy the payload as-is, so they inherit the encryption."""
+        payload = encrypt_payload(payload)
         stmt = (
             pg_insert(PipelineStep)
             .values(

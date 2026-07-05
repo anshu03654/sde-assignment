@@ -14,6 +14,7 @@ from typing import Optional
 from src.config import settings
 from src.tasks.celery_app import celery_app
 from src.services.audit import SEVERITY_ALERT, SEVERITY_WARNING, audit_logger
+from src.services.crypto import decrypt_payload
 from src.services.llm_client import RateLimitError
 from src.services.pipeline_steps import StepDeferred, step_machine
 from src.services.post_call_processor import PostCallProcessor, PostCallContext
@@ -70,11 +71,12 @@ async def execute_step(step_id: uuid.UUID) -> Optional[str]:
         return None  # duplicate delivery, not due, or already done
 
     try:
+        payload = decrypt_payload(step.payload)
         async with _lease_heartbeat(step.id):
             if step.step == StepName.ANALYSIS.value:
-                detail = await _run_analysis(step)
+                detail = await _run_analysis(step, payload)
             elif step.step == StepName.RECORDING.value:
-                detail = await _run_recording(step)
+                detail = await _run_recording(step, payload)
             else:
                 raise ValueError(f"unknown step type: {step.step}")
     except StepDeferred as d:
@@ -91,9 +93,7 @@ async def execute_step(step_id: uuid.UUID) -> Optional[str]:
     return "succeeded"
 
 
-async def _run_analysis(step: PipelineStep) -> dict:
-    payload = step.payload
-
+async def _run_analysis(step: PipelineStep, payload: dict) -> dict:
     # Triage runs in the worker, not just at intake: a requeued or replayed
     # step re-classifies, so the short gate can never be bypassed (AC8) and
     # lane assignment survives crash recovery.
@@ -234,8 +234,7 @@ async def _dispatch_downstream(step: PipelineStep, payload: dict, *,
         logger.warning("lead_stage_update_failed", extra={"interaction_id": str(step.interaction_id), "error": str(e)})
 
 
-async def _run_recording(step: PipelineStep) -> dict:
-    payload = step.payload
+async def _run_recording(step: PipelineStep, payload: dict) -> dict:
     call_sid = payload.get("call_sid") or ""
     account_id = payload.get("exotel_account_id") or ""
 

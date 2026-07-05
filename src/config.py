@@ -1,5 +1,9 @@
 import os
 
+from dotenv import load_dotenv
+
+load_dotenv()
+
 
 class Settings:
     DATABASE_URL: str = os.getenv(
@@ -84,6 +88,12 @@ class Settings:
     # message; the reconciler re-enqueues it.
     STEP_ENQUEUE_STALE_SECONDS: int = int(os.getenv("STEP_ENQUEUE_STALE_SECONDS", "300"))
     RECONCILE_INTERVAL_SECONDS: int = int(os.getenv("RECONCILE_INTERVAL_SECONDS", "30"))
+
+    # ── Security ──────────────────────────────────────────────────────────────
+    # Fernet key for transcript encryption at rest. Never committed: comes
+    # from the environment or .env (see .env.example). Tests generate an
+    # ephemeral key in conftest.py.
+    ENCRYPTION_KEY: str = os.getenv("ENCRYPTION_KEY", "")
 
     # ── Alerts ────────────────────────────────────────────────────────────────
     # Hot backlog threshold tracks A1's ~2 minute urgent-result target.

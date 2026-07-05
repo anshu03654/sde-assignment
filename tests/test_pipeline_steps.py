@@ -141,7 +141,8 @@ async def test_exhausted_step_is_dead_lettered_with_alert():
             )
         ).scalars().one()
 
-    assert letter.payload == {"transcript_text": "agent: hello"}
+    from src.services.crypto import decrypt_payload
+    assert decrypt_payload(letter.payload) == {"transcript_text": "agent: hello"}
     assert letter.attempts == step.max_attempts
     assert alert.severity == "alert"
     assert alert.detail["dead_letter_id"] == str(letter.id)

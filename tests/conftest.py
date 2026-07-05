@@ -2,6 +2,13 @@ import json
 import os
 import subprocess
 import sys
+
+from cryptography.fernet import Fernet
+
+# Ephemeral per-run encryption key, set before any src import evaluates
+# settings. Nothing committed, nothing persisted (Constraint 5).
+os.environ.setdefault("ENCRYPTION_KEY", Fernet.generate_key().decode())
+
 import pytest
 import pytest_asyncio
 from pathlib import Path

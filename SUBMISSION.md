@@ -282,7 +282,15 @@ The remaining tier adds `signal_deliveries` here when it lands.
 
 ## 11. Security
 
-TBD.
+**What is sensitive here (A8):** transcripts are recorded conversations containing lead PII — names, phone numbers, appointment details, complaints. Recordings are the same content as audio. The `leads` table holds names, phones, emails. Token usage and audit metadata are business-sensitive but not PII (deliberately: no audit event ever contains transcript content, only counts and classifications).
+
+**At rest.** Transcript fields (`transcript_text`, `conversation_data`) are Fernet-encrypted (AES-128-CBC + HMAC) inside every `pipeline_steps` payload at creation — the single choke point all work flows through — and decrypted only in the worker at execution. Dead letters copy the payload as-is, so parked failures inherit the encryption for however long they sit. A dump of the pipeline tables leaks no conversation content; the tests assert the at-rest bytes contain none of the seeded PII. Recordings: production uploads set S3 server-side encryption with bucket policies denying unencrypted puts (documented, not exercised — S3 is mocked per A6). The pre-existing `interactions.conversation_data` column remains plaintext: encrypting it is a data migration over live customer data with dashboard read-path changes, out of scope here and listed as a known weakness (§14).
+
+**Key management.** The key comes from the environment (`.env`, gitignored; `.env.example` documents generation) — never committed. Tests generate an ephemeral key per run. Rotation is out of scope: it needs envelope encryption or a re-encryption job, noted in §15.
+
+**In transit.** External calls (Exotel, LLM provider, S3) are HTTPS; Postgres/Redis links run inside the deployment's private network, with TLS assumed for anything crossing a boundary.
+
+**Access discipline.** Logs and audit events carry IDs, classifications, and counts — never transcript text, so log aggregators and the `audit_events` table stay PII-free by construction. The replay path (dead letters) returns encrypted payloads only to the worker that owns the key.
 
 ---
 

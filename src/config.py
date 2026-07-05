@@ -34,6 +34,15 @@ class Settings:
     # minute before hitting LLM_TOKENS_PER_MINUTE.
     LLM_AVG_TOKENS_PER_CALL: int = int(os.getenv("LLM_AVG_TOKENS_PER_CALL", "1500"))
 
+    # ── Rate limiting ─────────────────────────────────────────────────────────
+    # Pre-call cost estimate: prompt chars/4 plus this completion allowance.
+    # The TPM margin keeps reservations below the hard limit so estimate
+    # error absorbed between acquire and settle can't provoke a 429.
+    LLM_COMPLETION_TOKEN_ALLOWANCE: int = int(os.getenv("LLM_COMPLETION_TOKEN_ALLOWANCE", "500"))
+    RATE_LIMIT_TPM_MARGIN: float = float(os.getenv("RATE_LIMIT_TPM_MARGIN", "0.9"))
+    HOT_LANE_MAX_UTIL: float = 1.0
+    COLD_LANE_MAX_UTIL: float = float(os.getenv("COLD_LANE_MAX_UTIL", "0.7"))
+
     # ── Recording ─────────────────────────────────────────────────────────────
     # Recording retries ride the step machine's backoff (STEP_BACKOFF_*):
     # polls at ~30s/90s/210s/450s/930s after intake cover Exotel's 10-120s

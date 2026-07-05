@@ -82,17 +82,23 @@ Rate limiting, triage lanes, and budget enforcement slot into the analysis step 
 
 ## 4. Rate Limit Management
 
+The core principle: **budget is acquired before the provider sees a request, never reconciled after a 429.** The scaffold fired first and failed later; this design refuses itself first, so the provider's limit is physically unreachable by our own traffic.
+
 ### How you track rate limit usage
 
-TBD.
+Usage lives in Redis, one hash per fixed 60-second window (the provider's own granularity), tracking tokens and requests consumed. The check-and-reserve is a Lua script, because dozens of workers race for the same budget and "read, compare, increment" must be one atomic operation — two workers both seeing "1,400 tokens left" and both proceeding is exactly how you 429.
+
+Cost is not knowable before the call, so accounting is **estimate-then-settle**: acquire reserves `prompt_chars/4 + 500` tokens; after the response, the provider's actual `usage.total_tokens` settles the difference — an overestimate credits the pool back for the next caller, an underestimate debits it. Between acquire and settle the estimate can be wrong, so reservations only run up to **90% of the hard TPM limit** — the 10% margin is the buffer that absorbs estimate error. Window keys expire after 180 seconds; the accounting cleans itself up.
 
 ### How you decide what to process now vs. defer
 
-TBD.
+Two mechanisms, one number. Each request declares a lane, and each lane has a utilisation ceiling: **hot work may use 100% of budget, cold work only runs while utilisation is below 70%**. During a burst, utilisation exceeds 70% almost immediately — cold analyses stop being admitted and defer, leaving the whole budget to time-critical work. In quiet minutes, utilisation drops and the deferred cold backlog drains automatically. There is no scheduler process making decisions: the ceiling *is* the scheduling policy. What makes a call hot vs cold is triage (§6, Should tier); until then every call is hot, which is safe (just not yet prioritised).
 
 ### What happens when the limit is hit (recovery, not crash)
 
-TBD.
+Denial is a **deferral, not a failure**. The step machine moves the step's `scheduled_at` to the next window boundary (plus 0–5s of jitter so 5,000 deferred calls don't stampede the same second), consumes no retry attempt, and emits an `llm_budget_denied` audit event with the reason and wait. The reconciler re-enqueues it when the time comes. Compare the scaffold: 429 → exception → fixed 60s Celery retry at the back of a 100K queue.
+
+Two belt-and-braces paths: if the provider 429s anyway (limits changed upstream), the reservation is released, an `alert`-severity `llm_provider_429` event fires (this should never happen — an alert, not a log line), and the step defers honouring the provider's `Retry-After`. If the LLM call fails for any other reason, the reservation is released too — failed calls don't leak budget.
 
 ---
 
@@ -247,6 +253,8 @@ What changed is behaviour behind the contract:
 | Pooled async DB engine (scaffold default) | Fewer connection handshakes | asyncpg pool connections bind to one event loop; this app creates a loop per Celery task, so pooling breaks across loops (latent scaffold bug, exposed by the audit tests). Chose `NullPool`; real pooling belongs to pgbouncer at the infra layer. |
 | Module-level async Redis client (scaffold default) | Simple import-and-use | Same loop-binding bug as the DB engine: breaks from the second Celery task per worker process. Chose a loop-local wrapper that recreates the client when the loop changes. |
 | Canned-string mock LLM (scaffold default: always "unknown", always 1500 tokens) | Simplest possible stub | A mock that always answers the same thing can't test routing, triage, or token accounting. Chose a deterministic keyword-driven mock that classifies the fixture transcripts (Hinglish included), returns prompt-proportional token usage, and injects 429s/latency on demand — so rate-limit and triage behaviour is testable with no API key (Constraint 5). |
+| Sliding-window rate limiting | Smoother than fixed windows; no boundary burst | A fixed window admits up to ~2× in the seconds straddling a boundary. Accepted: the 10% TPM margin absorbs it, and the fixed-window Lua script is simple enough to verify by reading. A sliding log costs a sorted-set per request and far trickier atomicity. |
+| Token bucket per second (classic) | Industry-standard shape | The provider enforces per-minute quotas, so per-second smoothing adds machinery without changing what the provider sees. Matching their window makes usage vs limit directly comparable. |
 
 ---
 

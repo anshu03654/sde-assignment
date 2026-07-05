@@ -8,14 +8,16 @@ import asyncio
 import logging
 import uuid
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from typing import Optional
 
 from src.config import settings
 from src.tasks.celery_app import celery_app
-from src.services.audit import SEVERITY_WARNING, audit_logger
-from src.services.pipeline_steps import step_machine
+from src.services.audit import SEVERITY_ALERT, SEVERITY_WARNING, audit_logger
+from src.services.llm_client import RateLimitError
+from src.services.pipeline_steps import StepDeferred, step_machine
 from src.services.post_call_processor import PostCallProcessor, PostCallContext
+from src.services.rate_limiter import rate_limiter
 from src.services.recording import RecordingFetchError, RecordingNotReady, fetch_recording_url, upload_to_s3
 from src.services.signal_jobs import trigger_signal_jobs, update_lead_stage
 from src.services.metrics import metrics_tracker
@@ -62,6 +64,9 @@ async def execute_step(step_id: uuid.UUID) -> Optional[str]:
                 detail = await _run_recording(step)
             else:
                 raise ValueError(f"unknown step type: {step.step}")
+    except StepDeferred as d:
+        await step_machine.defer(step.id, d.retry_at, d.reason)
+        return "deferred"
     except Exception as e:
         logger.exception(
             "step_execution_failed",
@@ -99,9 +104,62 @@ async def _run_analysis(step: PipelineStep) -> dict:
         exotel_account_id=payload.get("exotel_account_id"),
     )
 
+    # Admission control BEFORE the provider sees anything (AC1). Denial is a
+    # deferral, not a failure: the step re-runs when the window has budget.
+    estimate = len(ctx.transcript_text) // 4 + settings.LLM_COMPLETION_TOKEN_ALLOWANCE
+    lane = step.lane or "hot"
+    decision = await rate_limiter.acquire(estimate, lane=lane)
+    if not decision.allowed:
+        retry_at = datetime.now(timezone.utc) + timedelta(seconds=decision.retry_after)
+        await audit_logger.emit(
+            interaction_id=step.interaction_id,
+            customer_id=step.customer_id,
+            campaign_id=step.campaign_id,
+            step=step.step,
+            event_type="llm_budget_denied",
+            severity=SEVERITY_WARNING,
+            detail={"reason": decision.reason, "lane": lane,
+                    "estimated_tokens": estimate,
+                    "retry_after_s": round(decision.retry_after, 1)},
+        )
+        raise StepDeferred(retry_at, decision.reason)
+
     await metrics_tracker.track_processing_started(str(step.interaction_id))
     processor = PostCallProcessor()
-    result = await processor.process_post_call(ctx, single_prompt=True)
+    try:
+        result = await processor.process_post_call(ctx, single_prompt=True)
+    except RateLimitError as e:
+        # Shouldn't happen with admission control; if the provider 429s
+        # anyway (limit changed upstream?), release the reservation, alert,
+        # and honour their Retry-After. Never surfaces as an unhandled error.
+        await rate_limiter.settle(estimate, 0)
+        await audit_logger.emit(
+            interaction_id=step.interaction_id,
+            customer_id=step.customer_id,
+            campaign_id=step.campaign_id,
+            step=step.step,
+            event_type="llm_provider_429",
+            severity=SEVERITY_ALERT,
+            detail={"retry_after_s": e.retry_after},
+        )
+        raise StepDeferred(
+            datetime.now(timezone.utc) + timedelta(seconds=e.retry_after),
+            "provider_429",
+        )
+    except Exception:
+        await rate_limiter.settle(estimate, 0)  # failed call spent nothing
+        raise
+
+    await rate_limiter.settle(estimate, result.tokens_used)
+    await audit_logger.emit(
+        interaction_id=step.interaction_id,
+        customer_id=step.customer_id,
+        campaign_id=step.campaign_id,
+        step=step.step,
+        event_type="llm_completed",
+        detail={"tokens_estimated": estimate, "tokens_used": result.tokens_used,
+                "call_stage": result.call_stage, "lane": lane},
+    )
     await metrics_tracker.track_processing_completed(
         str(step.interaction_id), result.tokens_used, result.latency_ms
     )

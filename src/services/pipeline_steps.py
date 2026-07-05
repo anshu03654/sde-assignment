@@ -23,6 +23,16 @@ logger = logging.getLogger(__name__)
 CLAIMABLE = (StepStatus.PENDING.value, StepStatus.ENQUEUED.value, StepStatus.DEFERRED.value)
 
 
+class StepDeferred(Exception):
+    """Raised by step handlers to push the step to the future without
+    consuming an attempt (e.g. rate-limit denial is not a failure)."""
+
+    def __init__(self, retry_at: datetime, reason: str):
+        super().__init__(reason)
+        self.retry_at = retry_at
+        self.reason = reason
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 

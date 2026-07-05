@@ -1,5 +1,6 @@
 from fastapi import FastAPI
 
+from src.api.admin import router as admin_router
 from src.api.endpoints import router
 
 app = FastAPI(
@@ -8,3 +9,4 @@ app = FastAPI(
 )
 
 app.include_router(router, prefix="/api/v1")
+app.include_router(admin_router, prefix="/api/v1/admin")

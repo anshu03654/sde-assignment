@@ -305,6 +305,8 @@ What changed is behaviour behind the contract:
 3. **No side effects fire from the endpoint anymore.** The premature signal dispatch with an empty analysis result is deleted; downstream systems now only ever receive real analysis output, from the worker.
 4. **Failure semantics:** if the broker is down at enqueue time, intake still returns 200 — the steps sit in `pending` and the reconciler enqueues them within 30 seconds. The webhook's success no longer depends on Redis being alive.
 
+**Added surface (new, additive — nothing existing changed):** an admin router under `/api/v1/admin` with four operational endpoints: `PUT /customers/{id}/config` (budgets and hot dispositions at runtime, with over-reservation rejected at config time per A4), `GET /customers/{id}/config`, `GET /interactions/{id}/audit` (the on-call query as an endpoint), and `POST /dead-letters/{id}/replay` (re-drive a parked failure once the cause is fixed; replay-once enforced). In production this router sits behind internal auth — the scaffold has no auth layer to integrate with, noted in §14.
+
 ---
 
 ## 13. Trade-offs & Alternatives Considered

@@ -246,6 +246,7 @@ What changed is behaviour behind the contract:
 | Audit trail in logs only (no table) | Zero schema cost, log aggregators can search | Logs rotate and aren't transactional. The 3-days-later debugging requirement needs an indexed, permanent record. Chose both: same fields to logs and to `audit_events`. |
 | Pooled async DB engine (scaffold default) | Fewer connection handshakes | asyncpg pool connections bind to one event loop; this app creates a loop per Celery task, so pooling breaks across loops (latent scaffold bug, exposed by the audit tests). Chose `NullPool`; real pooling belongs to pgbouncer at the infra layer. |
 | Module-level async Redis client (scaffold default) | Simple import-and-use | Same loop-binding bug as the DB engine: breaks from the second Celery task per worker process. Chose a loop-local wrapper that recreates the client when the loop changes. |
+| Canned-string mock LLM (scaffold default: always "unknown", always 1500 tokens) | Simplest possible stub | A mock that always answers the same thing can't test routing, triage, or token accounting. Chose a deterministic keyword-driven mock that classifies the fixture transcripts (Hinglish included), returns prompt-proportional token usage, and injects 429s/latency on demand — so rate-limit and triage behaviour is testable with no API key (Constraint 5). |
 
 ---
 

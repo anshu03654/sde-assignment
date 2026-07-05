@@ -29,6 +29,7 @@ from dataclasses import dataclass
 
 from src.config import settings
 from src.services.circuit_breaker import circuit_breaker
+from src.services.llm_client import LLMClient, get_llm_client
 
 logger = logging.getLogger(__name__)
 
@@ -74,6 +75,9 @@ class PostCallProcessor:
     actual tokens/minute. By the time the circuit breaker trips (at 90% RPM),
     we've already been 429-ing for a while.
     """
+
+    def __init__(self, llm_client: Optional[LLMClient] = None):
+        self._llm_client = llm_client or get_llm_client()
 
     async def process_post_call(
         self, ctx: PostCallContext, single_prompt: bool = True
@@ -184,26 +188,8 @@ Respond in JSON format:
         )
 
     async def _call_llm(self, prompt: str) -> dict:
-        """
-        Call the configured LLM provider.
-
-        In production this is an httpx POST to the provider's API.
-        A 429 response raises an exception that propagates up to the Celery
-        retry handler — which retries after a fixed 60-second delay regardless
-        of the Retry-After header the provider sends back.
-
-        Mock implementation for the assessment.
-        """
-        # The provider's response includes a `usage` block:
-        # {"prompt_tokens": N, "completion_tokens": M, "total_tokens": N+M}
-        # We surface total_tokens in AnalysisResult but don't write it back
-        # anywhere that could be used for budget tracking or alerting.
-        return {
-            "call_stage": "unknown",
-            "entities": {},
-            "summary": "Mock analysis result",
-            "usage": {"total_tokens": 1500},
-        }
+        """Delegates to the configured LLMClient (mock locally, real in prod)."""
+        return await self._llm_client.complete(prompt)
 
     def _parse_response(self, response: dict, latency_ms: float) -> AnalysisResult:
         return AnalysisResult(

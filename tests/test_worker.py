@@ -18,7 +18,16 @@ ANALYSIS_PAYLOAD = {
     "agent_id": "e0000000-0000-0000-0000-000000000001",
     "call_sid": "exotel-call-001",
     "transcript_text": "agent: Hello\ncustomer: Yes, confirmed for 3 PM\n" * 3,
-    "conversation_data": {},
+    "conversation_data": {
+        "transcript": [
+            {"role": "agent", "content": "Hello, am I speaking with Mr. Sharma?"},
+            {"role": "customer", "content": "Yes, speaking."},
+            {"role": "agent", "content": "Can we reschedule your evaluation?"},
+            {"role": "customer", "content": "Tomorrow 3 PM works."},
+            {"role": "agent", "content": "Confirmed for 3 PM tomorrow."},
+            {"role": "customer", "content": "Okay, bye."},
+        ]
+    },
     "additional_data": {},
     "ended_at": datetime.now(timezone.utc).isoformat(),
     "exotel_account_id": "acct-1",
@@ -88,6 +97,33 @@ async def test_failing_analysis_schedules_retry():
     assert row.status == StepStatus.PENDING.value
     assert row.last_error == "provider exploded"
     assert row.scheduled_at > datetime.now(timezone.utc)
+
+
+@pytest.mark.asyncio
+async def test_short_transcript_never_touches_llm():
+    """AC8: the gate lives in the worker, so replayed/requeued steps skip
+    the LLM too — not only fresh webhook traffic."""
+    short_payload = dict(
+        ANALYSIS_PAYLOAD,
+        conversation_data={
+            "transcript": [
+                {"role": "agent", "content": "Hello, am I—"},
+                {"role": "customer", "content": "Wrong number."},
+            ]
+        },
+    )
+    step = await make_step(payload=short_payload)
+
+    with patch(
+        "src.services.post_call_processor.PostCallProcessor._call_llm",
+        new_callable=AsyncMock,
+    ) as llm:
+        outcome = await execute_step(step.id)
+
+    assert outcome == "succeeded"
+    llm.assert_not_called()
+    row = await step_machine.get(step.id)
+    assert row.status == StepStatus.SUCCEEDED.value
 
 
 @pytest.mark.asyncio

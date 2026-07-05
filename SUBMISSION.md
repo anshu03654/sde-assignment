@@ -47,12 +47,36 @@ Baseline on the unmodified scaffold (commit `e2b83ee`): `docker-compose up -d` w
 ## 3. Architecture Overview
 
 ```
-[diagram — added with the intake/worker commits]
+Exotel ──POST /session/{sid}/interaction/{iid}/end──▶ FastAPI intake
+              │
+              │  ONE Postgres transaction:
+              │    interaction status → ENDED
+              │    INSERT pipeline_steps: analysis, recording   (UNIQUE per interaction+step)
+              │    INSERT audit_events: call_ended
+              │  then best-effort Celery enqueue → 200 to Exotel in milliseconds
+              ▼
+    pipeline_steps  (Postgres — source of truth for all work)
+        ▲                                ▲
+        │ claim / lease / heartbeat      │ re-enqueue: due work, expired leases,
+        │                                │ lost enqueues
+   Celery workers                   reconciler (beat, every 30s)
+        │
+        ├── analysis step:  short gate (<4 turns → no LLM, AC8)
+        │                   → LLM analysis → signals + lead stage (real result only)
+        └── recording step: fetch from Exotel → S3     [runs in PARALLEL to analysis]
+
+   every state transition ──▶ audit_events + structured log
 ```
+
+Rate limiting, triage lanes, and budget enforcement slot into the analysis step (§4–§6); the diagram grows with those sections.
 
 ### Key design decisions
 
-TBD.
+1. **Postgres is the source of truth; Celery/Redis is transport.** Work exists as a row before any message exists, so infrastructure failure can delay work but never erase it (Constraint 1).
+2. **Intake is transactional and idempotent.** Status change, step creation, and the audit event commit together, and the unique constraint makes Exotel's webhook retries no-ops. The enqueue after commit is best-effort by design — the reconciler repairs anything lost, so intake never depends on Redis being healthy.
+3. **Recording and analysis are independent parallel steps.** The LLM reads the transcript, not the audio. Splitting them removes the scaffold's 45-second recording wait from every analysis.
+4. **Downstream actions fire only after analysis exists.** The scaffold's empty-payload signal dispatch from the endpoint is deleted, not patched.
+5. **The short-call gate lives in the worker.** Any path into analysis — fresh, retried, replayed — hits it, so quota can't leak through crash recovery (AC8).
 
 ---
 
@@ -103,7 +127,7 @@ TBD.
 
 **Failures back off exponentially and are never dropped.** A failed attempt reschedules the step at 30s doubling per attempt, capped at 15 minutes — not the scaffold's fixed 60s regardless of cause. After 6 attempts the step goes to `dead` and its full payload is copied to `dead_letters`, so a permanently failing interaction can be replayed after the underlying cause is fixed, instead of being reconstructed from log archaeology. Going dead fires an `alert`-severity audit event. A rate-limit deferral is deliberately not a failure: it consumes no attempt and doesn't back off — it just moves `scheduled_at` to when budget exists.
 
-This replaces both halves of the fragile pair: Celery's own retry (uncoordinated with the Redis retry queue, able to double-process) and `retry_queue.py` (same Redis as the thing it backs up, non-atomic dequeue, no dead-lettering). Both are retired in the intake commit.
+This replaces both halves of the fragile pair, and both are now deleted: the legacy Celery task with its uncoordinated `self.retry()` (able to double-process against the Redis retry queue), and `retry_queue.py` itself (same Redis as the thing it backed up, non-atomic dequeue, no dead-lettering). The step machine's claim/backoff/dead-letter path is the only retry mechanism left.
 
 ---
 
@@ -198,7 +222,14 @@ TBD.
 
 ## 12. API Interface
 
-TBD.
+**The external contract is unchanged: same route, same request body, same response shape.** Exotel doesn't care about our internals, and keeping the contract means no coordination with the telephony provider and no risk window during rollout. This is a deliberate decision, not an omission (Constraint 6).
+
+What changed is behaviour behind the contract:
+
+1. **Intake is idempotent.** Exotel retries on its 5s timeout; previously each retry re-enqueued the full processing payload. Now a retry creates nothing (unique constraint on interaction+step) and returns 200 with a "duplicate" message — same status code, so a retrying client needs no changes.
+2. **The 200 means something stronger now.** Before: "we put a message on a queue" (which a Redis restart could erase). Now: "the work is committed to Postgres". The response is returned only after the transaction commits.
+3. **No side effects fire from the endpoint anymore.** The premature signal dispatch with an empty analysis result is deleted; downstream systems now only ever receive real analysis output, from the worker.
+4. **Failure semantics:** if the broker is down at enqueue time, intake still returns 200 — the steps sit in `pending` and the reconciler enqueues them within 30 seconds. The webhook's success no longer depends on Redis being alive.
 
 ---
 

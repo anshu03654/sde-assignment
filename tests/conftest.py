@@ -1,5 +1,7 @@
 import json
 import os
+import subprocess
+import sys
 import pytest
 import pytest_asyncio
 from pathlib import Path
@@ -10,6 +12,19 @@ from datetime import datetime
 
 
 FIXTURES_DIR = Path(__file__).parent / "fixtures"
+REPO_ROOT = Path(__file__).parent.parent
+
+
+@pytest.fixture(scope="session", autouse=True)
+def migrated_database():
+    """Tests that touch Postgres assume the schema is at head (Constraint 5:
+    docker-compose up + pytest, nothing else)."""
+    subprocess.run(
+        [sys.executable, "-m", "alembic", "upgrade", "head"],
+        check=True,
+        cwd=REPO_ROOT,
+        capture_output=True,
+    )
 
 
 @pytest.fixture

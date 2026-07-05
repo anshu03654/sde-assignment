@@ -46,11 +46,27 @@ Baseline on the unmodified scaffold (commit `e2b83ee`): `docker-compose up -d` w
 
 ## 3. Architecture Overview
 
+```
+[diagram — added with the intake/worker commits]
+```
+
+### Key design decisions
+
 TBD.
 
 ---
 
 ## 4. Rate Limit Management
+
+### How you track rate limit usage
+
+TBD.
+
+### How you decide what to process now vs. defer
+
+TBD.
+
+### What happens when the limit is hit (recovery, not crash)
 
 TBD.
 
@@ -58,7 +74,10 @@ TBD.
 
 ## 5. Per-Customer Token Budgeting
 
-TBD.
+- How do you allocate capacity across customers? TBD.
+- What guarantees does a customer with a pre-allocated budget receive? TBD.
+- What happens when a customer exceeds their budget? TBD.
+- What happens to unallocated headroom? TBD.
 
 ---
 
@@ -82,7 +101,17 @@ TBD.
 
 ## 9. Auditability & Observability
 
-TBD.
+**Every pipeline event goes to two places with identical fields: a structured log line and a row in `audit_events`.** Logs give real-time visibility and feed whatever log aggregator runs in production. The table is the permanent, queryable record — logs rotate, Postgres doesn't. A DB outage never blocks processing: if the audit insert fails, the failure itself is logged and the pipeline continues, so observability degrades to logs-only instead of taking the system down.
+
+### What you log (and what fields every log event includes)
+
+Every event carries: `interaction_id` (the correlation ID — mandatory, enforced by the API of `audit_logger.emit`), `customer_id`, `campaign_id`, `step` (analysis/recording/signal/intake), `event_type`, `severity`, a JSONB `detail`, and a timestamp. Event types cover every stage transition (call_ended, step_claimed, llm_requested, llm_completed, recording_uploaded, signal_delivered, ...) and every error path (llm_budget_denied, recording_not_ready, step_dead, audit_persist_failed, ...). Severity has three levels: `info` for normal transitions, `warning` for retryable failures, `alert` for things a human must see.
+
+**The on-call story.** "Interaction X failed 3 days ago, why?" is one query: `SELECT * FROM audit_events WHERE interaction_id = 'X' ORDER BY created_at`. The result reads as a timeline — what ran, what it decided, where it stopped, and the error detail at the point of failure. The index `(interaction_id, created_at)` makes this cheap at any table size; `(severity, created_at)` serves the reverse question, "what needs attention right now". Writes can join the caller's DB transaction (pass `session=`), so an event and the state change it describes commit or roll back together.
+
+### Alert conditions
+
+Covered with the alerts implementation (Should tier): thresholds on rate-limit utilisation, hot-lane backlog age, dead-letter arrivals, and recording failures.
 
 ---
 
@@ -110,7 +139,8 @@ TBD.
 
 | Option | Why Considered | Why Rejected / What You Chose Instead |
 |--------|---------------|--------------------------------------|
-| TBD | | |
+| Audit trail in logs only (no table) | Zero schema cost, log aggregators can search | Logs rotate and aren't transactional. The 3-days-later debugging requirement needs an indexed, permanent record. Chose both: same fields to logs and to `audit_events`. |
+| Pooled async DB engine (scaffold default) | Fewer connection handshakes | asyncpg pool connections bind to one event loop; this app creates a loop per Celery task, so pooling breaks across loops (latent scaffold bug, exposed by the audit tests). Chose `NullPool`; real pooling belongs to pgbouncer at the infra layer. |
 
 ---
 

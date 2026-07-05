@@ -34,15 +34,56 @@ async def test_fixture_lands_in_labelled_lane(sample_transcripts, key):
 
 
 @pytest.mark.asyncio
-async def test_ambiguous_hinglish_defeats_rules_and_defaults_cold(sample_transcripts):
+async def test_ambiguous_hinglish_falls_through_to_cheap_llm(sample_transcripts):
     """The fixture planted to defeat keyword matching: rules must NOT claim
-    a disposition; until the cheap-LLM fallback lands, ambiguity → cold."""
+    a disposition; the cheap-LLM fallback classifies it instead."""
     decision = await classify_fixture(sample_transcripts, "hinglish_ambiguous")
 
-    assert decision.source == "fallback_default"
-    assert decision.disposition is None
-    assert decision.lane == triage.LANE_COLD
+    assert decision.source == "llm"
+    assert decision.disposition == "considering"
     assert decision.lane == sample_transcripts["hinglish_ambiguous"]["expected_lane"]
+
+
+@pytest.mark.asyncio
+async def test_triage_llm_denied_budget_degrades_to_cold(sample_transcripts):
+    """No budget even for the tiny classifier: degrade to cold, never block."""
+    from src.services.rate_limiter import RateLimitDecision
+
+    with patch(
+        "src.services.triage.rate_limiter.acquire",
+        new_callable=AsyncMock,
+        return_value=RateLimitDecision(False, "tpm_exhausted", retry_after=10.0),
+    ):
+        decision = await classify_fixture(sample_transcripts, "hinglish_ambiguous")
+
+    assert decision.source == "fallback_no_budget"
+    assert decision.lane == triage.LANE_COLD
+
+
+@pytest.mark.asyncio
+async def test_triage_llm_spend_is_attributed(sample_transcripts):
+    """Constraint 3 covers triage tokens too: purpose='triage' usage row."""
+    from sqlalchemy import select
+    from src.models import LLMUsage
+    from src.utils.db import async_session_factory
+
+    interaction_id, campaign_id = uuid.uuid4(), uuid.uuid4()
+    transcript = sample_transcripts["hinglish_ambiguous"]["transcript"]
+
+    decision = await triage.classify(
+        transcript, _text(transcript), uuid.uuid4(),
+        interaction_id=interaction_id, campaign_id=campaign_id,
+    )
+
+    assert decision.source == "llm"
+    async with async_session_factory() as session:
+        row = (
+            await session.execute(
+                select(LLMUsage).where(LLMUsage.interaction_id == interaction_id)
+            )
+        ).scalars().one()
+    assert row.purpose == "triage"
+    assert 0 < row.tokens_used < 500  # ~20x cheaper than a full analysis
 
 
 @pytest.mark.asyncio

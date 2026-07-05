@@ -87,7 +87,8 @@ async def _run_analysis(step: PipelineStep) -> dict:
     # lane assignment survives crash recovery.
     transcript = payload.get("conversation_data", {}).get("transcript", [])
     decision = await triage.classify(
-        transcript, payload.get("transcript_text", ""), step.customer_id
+        transcript, payload.get("transcript_text", ""), step.customer_id,
+        interaction_id=step.interaction_id, campaign_id=step.campaign_id,
     )
     await audit_logger.emit(
         interaction_id=step.interaction_id,

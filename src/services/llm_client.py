@@ -64,7 +64,13 @@ class MockLLMClient(LLMClient):
         if self.latency_ms:
             await asyncio.sleep(self.latency_ms / 1000)
 
-        text = prompt.lower()
+        # Classify from the transcript lines only, like a real model would —
+        # never from the prompt's own instructions (which may name the labels).
+        transcript_lines = [
+            line for line in prompt.splitlines()
+            if re.match(r"^(agent|customer):", line, re.IGNORECASE)
+        ]
+        text = ("\n".join(transcript_lines) if transcript_lines else prompt).lower()
         call_stage = "unknown"
         for stage, pattern in _DISPOSITION_RULES:
             if re.search(pattern, text):

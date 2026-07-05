@@ -88,7 +88,9 @@ TBD.
 
 ## 10. Data Model
 
-TBD.
+**Migration tooling.** Schema changes ship as versioned Alembic migrations, not edits to `data/schema.sql`. The reason: `schema.sql` only runs when a fresh Postgres volume is created, so it can never change a database that already has data — and in production this system always has data. Alembic is SQLAlchemy's own migration tool and the codebase already defines its models on a SQLAlchemy declarative `Base`, so new tables are defined as models next to the existing ones and the migration is generated from them. `alembic/env.py` reads the database URL from `src/config.py`, the same setting the app uses, so migrations and application can never point at different databases. The pre-existing tables (`leads`, `sessions`, `interactions`) stay owned by `schema.sql` as the baseline — the standard approach when adopting Alembic on an existing database.
+
+Tables are added incrementally: each feature ships its own migration in the commit that needs it. The full schema and per-table reasoning accumulate below.
 
 ---
 

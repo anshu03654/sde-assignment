@@ -58,5 +58,14 @@ class Settings:
     POSTCALL_MAX_RETRIES: int = 3
     POSTCALL_RETRY_DELAY: int = 60  # Fixed delay — not exponential backoff
 
+    # ── Durable pipeline steps ────────────────────────────────────────────────
+    # A running step holds a lease; if the worker dies, the lease expires and
+    # the reconciler re-enqueues. Failures back off exponentially: 30s doubling
+    # per attempt, capped at 15 min, dead-lettered after max attempts.
+    STEP_LEASE_SECONDS: int = int(os.getenv("STEP_LEASE_SECONDS", "120"))
+    STEP_MAX_ATTEMPTS: int = int(os.getenv("STEP_MAX_ATTEMPTS", "6"))
+    STEP_BACKOFF_BASE_SECONDS: int = 30
+    STEP_BACKOFF_CAP_SECONDS: int = 900
+
 
 settings = Settings()

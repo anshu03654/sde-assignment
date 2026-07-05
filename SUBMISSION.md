@@ -95,7 +95,13 @@ TBD.
 
 ## 8. Reliability & Durability
 
-TBD.
+**Postgres is the source of truth for work; Celery and Redis are just transport.** Every unit of post-call work is a row in `pipeline_steps` with a status machine: `pending → enqueued → running → succeeded`, plus `deferred` (pushed to the future by rate limiting) and `dead` (attempts exhausted). The row is created in the same transaction that marks the call ended, before anything touches Celery. If Redis loses the message, the row still says the work exists — nothing is ever only in memory.
+
+**Claims and leases handle crashes.** A worker claims a step with a single atomic UPDATE that flips it to `running`, increments the attempt counter, and takes a 120-second lease, renewed by heartbeat while the step runs. The claim only succeeds if the step is claimable and due, so a duplicate Celery delivery — which Celery explicitly allows — claims zero rows and exits. If the worker dies mid-step, it stops heartbeating, the lease expires, and the reconciler (next commit) puts the step back in play. Kill -9, OOM, redeploy: same path, no special cases.
+
+**Failures back off exponentially and are never dropped.** A failed attempt reschedules the step at 30s doubling per attempt, capped at 15 minutes — not the scaffold's fixed 60s regardless of cause. After 6 attempts the step goes to `dead` and its full payload is copied to `dead_letters`, so a permanently failing interaction can be replayed after the underlying cause is fixed, instead of being reconstructed from log archaeology. Going dead fires an `alert`-severity audit event. A rate-limit deferral is deliberately not a failure: it consumes no attempt and doesn't back off — it just moves `scheduled_at` to when budget exists.
+
+This replaces both halves of the fragile pair: Celery's own retry (uncoordinated with the Redis retry queue, able to double-process) and `retry_queue.py` (same Redis as the thing it backs up, non-atomic dequeue, no dead-lettering). Both are retired in the intake commit.
 
 ---
 
@@ -120,6 +126,65 @@ Covered with the alerts implementation (Should tier): thresholds on rate-limit u
 **Migration tooling.** Schema changes ship as versioned Alembic migrations, not edits to `data/schema.sql`. The reason: `schema.sql` only runs when a fresh Postgres volume is created, so it can never change a database that already has data — and in production this system always has data. Alembic is SQLAlchemy's own migration tool and the codebase already defines its models on a SQLAlchemy declarative `Base`, so new tables are defined as models next to the existing ones and the migration is generated from them. `alembic/env.py` reads the database URL from `src/config.py`, the same setting the app uses, so migrations and application can never point at different databases. The pre-existing tables (`leads`, `sessions`, `interactions`) stay owned by `schema.sql` as the baseline — the standard approach when adopting Alembic on an existing database.
 
 Tables are added incrementally: each feature ships its own migration in the commit that needs it. The full schema and per-table reasoning accumulate below.
+
+**`audit_events`** — one row per pipeline event, keyed by `interaction_id` (§9). Indexed on `(interaction_id, created_at)` for the on-call timeline query and `(severity, created_at)` for "what needs attention now". `customer_id`/`campaign_id` are denormalised so billing and campaign queries need no joins.
+
+**`pipeline_steps`** — the durable work queue (§8). One row per (interaction, step); the unique constraint on that pair is what makes webhook retries and duplicate Celery deliveries harmless. `status` + `scheduled_at` are indexed together because the reconciler's scan and the "what is due" query filter on exactly that pair. `payload` carries everything the worker needs, so a step is executable even if Redis lost the original message. `lease_expires_at` is the crash detector.
+
+**`dead_letters`** — terminal failures with their full payload (§8). Exists so "retries exhausted" means "parked for replay", never "gone". `replayed_at` tracks whether a human has already re-driven it.
+
+The effective DDL (as produced by the migrations — `alembic upgrade head` creates exactly this):
+
+```sql
+CREATE TABLE audit_events (
+    id              bigserial PRIMARY KEY,
+    interaction_id  uuid NOT NULL,
+    customer_id     uuid,
+    campaign_id     uuid,
+    step            varchar(30),
+    event_type      varchar(60) NOT NULL,
+    severity        varchar(10) NOT NULL DEFAULT 'info',
+    detail          jsonb NOT NULL DEFAULT '{}',
+    created_at      timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX ix_audit_events_interaction_created ON audit_events (interaction_id, created_at);
+CREATE INDEX ix_audit_events_severity_created ON audit_events (severity, created_at);
+
+CREATE TABLE pipeline_steps (
+    id               uuid PRIMARY KEY,
+    interaction_id   uuid NOT NULL,
+    customer_id      uuid NOT NULL,
+    campaign_id      uuid NOT NULL,
+    step             varchar(30) NOT NULL,
+    status           varchar(15) NOT NULL DEFAULT 'pending',
+    lane             varchar(10),
+    attempt          integer NOT NULL DEFAULT 0,
+    max_attempts     integer NOT NULL DEFAULT 6,
+    scheduled_at     timestamptz NOT NULL DEFAULT now(),
+    lease_expires_at timestamptz,
+    payload          jsonb NOT NULL DEFAULT '{}',
+    last_error       text,
+    celery_task_id   varchar(255),
+    created_at       timestamptz NOT NULL DEFAULT now(),
+    updated_at       timestamptz NOT NULL DEFAULT now(),
+    completed_at     timestamptz,
+    CONSTRAINT uq_pipeline_steps_interaction_step UNIQUE (interaction_id, step)
+);
+CREATE INDEX ix_pipeline_steps_status_scheduled ON pipeline_steps (status, scheduled_at);
+
+CREATE TABLE dead_letters (
+    id             uuid PRIMARY KEY,
+    interaction_id uuid,
+    source         varchar(30) NOT NULL,
+    payload        jsonb NOT NULL,
+    error          text,
+    attempts       integer,
+    created_at     timestamptz NOT NULL DEFAULT now(),
+    replayed_at    timestamptz
+);
+```
+
+Later tiers add their tables here as they land (customer_config, llm_usage, signal_deliveries).
 
 ---
 

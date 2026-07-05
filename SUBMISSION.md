@@ -1,0 +1,123 @@
+# Post-Call Processing Pipeline — Design Document
+
+**Author:** Anshu Raj
+**Date:** 2026-07-05
+
+---
+
+## 1. Assumptions
+
+**A1 — What "needs immediate processing" means.** A call is urgent when someone is waiting on the result. A confirmed rebooking or demo needs its confirmation message sent while the commitment is fresh — minutes, not hours. An angry customer who was promised a callback "within the hour" needs to be routed to a human well inside that hour. Everything else is bookkeeping. "Not interested", "already purchased", "still thinking" — these update the funnel, and nobody notices if that happens 6 hours later. My working targets: urgent results within ~2 minutes of call end, deferrable results within 24 hours. Which outcomes count as urgent should be per-customer configuration, not a platform constant. The 24h target is my assumption and the first thing I would validate with the business.
+
+**A2 — One shared LLM provider, key, and model.** All customers share one provider account: 500 requests/min, 90,000 tokens/min (values from `src/config.py`). A full analysis costs ~1,500 tokens. That means a hard ceiling of **~60 full analyses per minute**. Every design decision below flows from that number. If the business can buy more keys, this design scales per-key — but nothing in the scaffold suggests that option exists, so I assume it doesn't.
+
+**A3 — Load shape.** A campaign completes ~100K calls in a few hours, peaking around 5,000 call-ends per minute (README). Peak demand is ~80× LLM capacity. No scheduler makes that fit in real time. The system must choose what runs now and defer the rest without losing anything.
+
+**A4 — Fairness is contractual.** Customers can pre-purchase a reserved slice of throughput (the README's "Customer A pre-allocates 20 of 100"). The platform knows these reservations, and the sum of reservations never exceeds total capacity — enforced when the config is written. I assume reserved and overage usage bill at the same rate; if not, the accounting in §5 already records the split.
+
+**A5 — Exotel behaviour.** Recordings become available 10–120 seconds after call end under load. The status endpoint is poll-friendly and not rate-limited (stated in `src/services/recording.py`). The call-end webhook has a 5-second timeout and may be retried, so intake must be idempotent.
+
+**A6 — Mocked persistence stays mocked for pre-existing entities.** The scaffold ships `_load_interaction` and status updates as mocks. Everything new in this design — pipeline steps, audit events, usage, budgets — uses real Postgres. Reads of interactions and leads keep the mocked path so the service runs without seeding a production dataset. The new architecture is real; the fixtures are the assignment's.
+
+**A7 — Token cost is estimable up front.** Prompt tokens ≈ characters/4, plus a bounded completion allowance. The provider returns exact usage in every response. Estimates are off by small factors, never orders of magnitude, so the limiter reserves on the estimate and settles to the actual (§4).
+
+**A8 — Security context.** Transcripts and recordings contain lead PII: names, phone numbers, appointments, complaints. The threat I address is exposure through database dumps and logs. Full key management and retention policy are out of scope; retention is a business decision this design leaves configurable (§11).
+
+---
+
+## 2. Problem Diagnosis
+
+**The root problem: the system spends a hard-limited resource with no admission control.** The rate limits sit in `src/config.py` as documentation. Nothing reads them. `PostCallProcessor.process_post_call` fires the LLM request unconditionally. At peak, ~5,000 calls/min hit a ~60 analyses/min ceiling, the provider answers with 429s, and each 429 becomes a Celery retry with a fixed 60s delay at the back of a 100K-deep queue. The retry queue lives in the same Redis as the broker, so the failure feeds itself. Everything else is secondary to this missing gate.
+
+The compounding flaws, verified in the code:
+
+1. **Nothing survives infrastructure failure.** Work exists only as Celery messages in Redis, which is in-memory. A broker restart deletes the queue. The "backup" retry queue (`retry_queue.py`) lives in the same Redis. The two retry mechanisms don't know about each other, so one task can be retried by both and processed twice. When retries run out, the payload is dropped with a log line — no dead-letter store, no replay path.
+2. **The recording pipeline is a blind 45-second sleep and a single attempt** (`recording.py`). Recordings arriving after 45s are lost, logged at DEBUG level — invisible in production. The sleep also blocks LLM analysis, which has zero dependency on the audio.
+3. **Capacity protection is a binary freeze measuring the wrong thing.** The circuit breaker counts requests, not tokens — and tokens are the limit that actually binds on long transcripts. It samples the counter after deciding to fire. At 89% capacity: full speed. At 90%: all dialling frozen for 30 minutes. That's a revenue stop triggered by a background job backlog.
+4. **No prioritisation, no fairness.** One queue, one priority. A confirmed rebooking waits behind tens of thousands of "not interested" calls. One customer's campaign starves another's completely.
+5. **No attribution.** Exact token usage arrives in every provider response, gets logged, and is thrown away. "How many tokens did Customer X use this hour?" cannot be answered. Billing requires it (Constraint 3).
+6. **Downstream actions fire before the analysis exists.** For long transcripts, the endpoint dispatches signal jobs with an empty `analysis_result={}` via fire-and-forget `asyncio.create_task`. Downstream systems get a useless payload, and a server restart silently discards even that.
+7. **The short-transcript gate only lives at the endpoint.** A requeued task re-enters analysis without it, so a crash-recovery path can burn LLM quota on a "wrong number" call (AC8 risk).
+8. **No correlation trail.** For a failed interaction from 3 days ago, there is no queryable record of which step failed, when, or why.
+
+Baseline on the unmodified scaffold (commit `e2b83ee`): `docker-compose up -d` works, `pytest tests/ -v` gives 5 passed. Two of those tests are `assert True` markers documenting the 45s sleep and the dialler freeze. They get replaced as the architecture changes.
+
+---
+
+## 3. Architecture Overview
+
+TBD.
+
+---
+
+## 4. Rate Limit Management
+
+TBD.
+
+---
+
+## 5. Per-Customer Token Budgeting
+
+TBD.
+
+---
+
+## 6. Differentiated Processing
+
+TBD.
+
+---
+
+## 7. Recording Pipeline
+
+TBD.
+
+---
+
+## 8. Reliability & Durability
+
+TBD.
+
+---
+
+## 9. Auditability & Observability
+
+TBD.
+
+---
+
+## 10. Data Model
+
+TBD.
+
+---
+
+## 11. Security
+
+TBD.
+
+---
+
+## 12. API Interface
+
+TBD.
+
+---
+
+## 13. Trade-offs & Alternatives Considered
+
+| Option | Why Considered | Why Rejected / What You Chose Instead |
+|--------|---------------|--------------------------------------|
+| TBD | | |
+
+---
+
+## 14. Known Weaknesses
+
+TBD.
+
+---
+
+## 15. What I Would Do With More Time
+
+TBD.

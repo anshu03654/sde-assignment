@@ -216,6 +216,15 @@ class StepStateMachine:
             await session.commit()
             return "retry_scheduled"
 
+    async def set_lane(self, step_id: uuid.UUID, lane: str) -> None:
+        async with async_session_factory() as session:
+            await session.execute(
+                update(PipelineStep)
+                .where(PipelineStep.id == step_id)
+                .values(lane=lane, updated_at=_now())
+            )
+            await session.commit()
+
     async def mark_enqueued(self, step_id: uuid.UUID, celery_task_id: str) -> None:
         async with async_session_factory() as session:
             await session.execute(

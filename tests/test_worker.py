@@ -67,7 +67,7 @@ async def test_analysis_step_executes_and_succeeds():
                 .order_by(AuditEvent.created_at, AuditEvent.id)
             )
         ).scalars().all()
-    assert events == ["step_claimed", "llm_completed", "step_succeeded"]
+    assert events == ["step_claimed", "triage_classified", "llm_completed", "step_succeeded"]
 
     # Constraint 3: the call's spend is attributed in llm_usage
     from src.models import LLMUsage

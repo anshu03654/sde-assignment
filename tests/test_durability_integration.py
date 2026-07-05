@@ -79,6 +79,7 @@ async def test_worker_killed_mid_task_resumes_and_completes():
         "step_claimed",        # doomed worker
         "step_lease_expired",  # reconciler notices the death
         "step_claimed",        # resumed
+        "triage_classified",
         "llm_completed",
         "step_succeeded",
     ]

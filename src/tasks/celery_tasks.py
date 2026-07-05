@@ -18,6 +18,7 @@ from src.services.llm_client import RateLimitError
 from src.services.pipeline_steps import StepDeferred, step_machine
 from src.services.post_call_processor import PostCallProcessor, PostCallContext
 from src.services.rate_limiter import rate_limiter
+from src.services import triage
 from src.services.recording import RecordingFetchError, RecordingNotReady, fetch_recording_url, upload_to_s3
 from src.services.signal_jobs import trigger_signal_jobs, update_lead_stage
 from src.services.metrics import metrics_tracker
@@ -81,13 +82,30 @@ async def execute_step(step_id: uuid.UUID) -> Optional[str]:
 async def _run_analysis(step: PipelineStep) -> dict:
     payload = step.payload
 
-    # The short-transcript gate lives here, not just at intake: a requeued or
-    # replayed step must never spend LLM quota on a hangup (AC8).
+    # Triage runs in the worker, not just at intake: a requeued or replayed
+    # step re-classifies, so the short gate can never be bypassed (AC8) and
+    # lane assignment survives crash recovery.
     transcript = payload.get("conversation_data", {}).get("transcript", [])
-    if len(transcript) < 4:
+    decision = await triage.classify(
+        transcript, payload.get("transcript_text", ""), step.customer_id
+    )
+    await audit_logger.emit(
+        interaction_id=step.interaction_id,
+        customer_id=step.customer_id,
+        campaign_id=step.campaign_id,
+        step=step.step,
+        event_type="triage_classified",
+        detail={"lane": decision.lane, "disposition": decision.disposition,
+                "source": decision.source},
+    )
+
+    if decision.lane == triage.LANE_SKIP:
         await _dispatch_downstream(step, payload, call_stage="short_call",
                                    analysis_result={"call_stage": "short_call"})
         return {"call_stage": "short_call", "tokens_used": 0, "llm_skipped": True}
+
+    if step.lane != decision.lane:
+        await step_machine.set_lane(step.id, decision.lane)
 
     ctx = PostCallContext(
         interaction_id=str(step.interaction_id),
@@ -107,7 +125,7 @@ async def _run_analysis(step: PipelineStep) -> dict:
     # Admission control BEFORE the provider sees anything (AC1). Denial is a
     # deferral, not a failure: the step re-runs when the window has budget.
     estimate = len(ctx.transcript_text) // 4 + settings.LLM_COMPLETION_TOKEN_ALLOWANCE
-    lane = step.lane or "hot"
+    lane = decision.lane
     customer_id = str(step.customer_id)
     decision = await rate_limiter.acquire(customer_id, estimate, lane=lane)
     if not decision.allowed:

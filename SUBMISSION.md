@@ -120,7 +120,15 @@ The model is **reserved slice + shared pool**, using the README's own numbers: t
 
 ## 6. Differentiated Processing
 
-TBD.
+**The mechanism is triage-then-lane.** Every analysis step is classified before any budget is spent, and the resulting lane (hot / cold / skip) drives the rate limiter's admission ceiling (§4): hot analyses may use the full budget, cold ones only run below 70% utilisation, and skip never touches the LLM at all. Urgency semantics come from A1: hot means a person is waiting on the result (confirmed bookings need their confirmation message now; escalations were promised a human within the hour), cold means funnel bookkeeping.
+
+**Classification is tiered, cheapest first:**
+
+1. **Short gate (free):** fewer than 4 transcript turns — wrong numbers, instant hangups — skip the LLM entirely and resolve as `short_call` directly. This check runs in the worker, so replayed and crash-recovered steps can't sneak past it (AC8).
+2. **High-precision rules (free):** regex signals that are unambiguous when present — "not interested", "already booked", "speak to a manager", "confirmed... tomorrow", Hinglish variants included. The rules are deliberately conservative: they only claim a disposition when the phrasing is decisive, and classify the clear majority of calls at zero token cost.
+3. **Ambiguity falls through.** The `hinglish_ambiguous` fixture ("dekhta hoon, sochna padega, budget tight hai...") is planted exactly to defeat keyword matching — no rule fires on it. The cheap-LLM classification fallback for these calls lands in the next commit; until then ambiguity defaults to **cold**, which is the safe direction: a mis-deferred urgent call is delayed, but a mis-hotted flood would burn the budget urgent calls depend on.
+
+**Which dispositions are "hot" is customer configuration, not code.** `customer_config.hot_dispositions` defaults to confirmed bookings, demos, and escalations; a customer for whom callbacks are revenue-critical flips one JSON array at runtime — no deployment (this is also the tested behaviour). The triage decision (lane, disposition, source) is written to the audit trail on every classification, so "why did this call wait 4 hours" is answerable.
 
 ---
 

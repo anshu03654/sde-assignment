@@ -78,6 +78,7 @@ Rate limiting, triage lanes, and budget enforcement slot into the analysis step 
 4. **Downstream actions fire only after analysis exists.** The scaffold's empty-payload signal dispatch from the endpoint is deleted, not patched.
 5. **The short-call gate lives in the worker.** Any path into analysis — fresh, retried, replayed — hits it, so quota can't leak through crash recovery (AC8).
 6. **Lanes are physically separate queues.** Analyses route to `postcall_hot` or `postcall_cold` by their triage lane (unclassified defaults to hot — treat unknown as urgent until known otherwise), recordings to `recordings`. A 100K cold backlog cannot occupy a hot worker's attention, and capacity is a deployment knob: `celery worker -Q postcall_hot` scales urgent throughput independently of everything else.
+7. **The dialler slows down instead of freezing (AC7).** `GET /admin/dialler/capacity` returns a dispatch factor the dialler multiplies into its outbound rate: 1.0 below 60% pressure, linear to 0.0 at 95%, where pressure is the worst of token utilisation, request utilisation, and hot-backlog depth. No trip state, no timer: the factor recomputes from live signals, so recovery is immediate when pressure drops. The circuit breaker — 89% full speed, 90% frozen for 30 minutes, counting requests instead of the tokens that actually bind — is deleted.
 
 ---
 
@@ -341,6 +342,7 @@ What changed is behaviour behind the contract:
 | Canned-string mock LLM (scaffold default: always "unknown", always 1500 tokens) | Simplest possible stub | A mock that always answers the same thing can't test routing, triage, or token accounting. Chose a deterministic keyword-driven mock that classifies the fixture transcripts (Hinglish included), returns prompt-proportional token usage, and injects 429s/latency on demand — so rate-limit and triage behaviour is testable with no API key (Constraint 5). |
 | Sliding-window rate limiting | Smoother than fixed windows; no boundary burst | A fixed window admits up to ~2× in the seconds straddling a boundary. Accepted: the 10% TPM margin absorbs it, and the fixed-window Lua script is simple enough to verify by reading. A sliding log costs a sorted-set per request and far trickier atomicity. |
 | Token bucket per second (classic) | Industry-standard shape | The provider enforces per-minute quotas, so per-second smoothing adds machinery without changing what the provider sees. Matching their window makes usage vs limit directly comparable. |
+| Fixing the circuit breaker (half-open states, token counting, shorter freezes) | Smaller diff than replacing it | Any breaker is still binary at its threshold, and freezing the *dialler* to protect the *post-call* pipeline couples revenue to a background backlog. A proportional dispatch factor removes the cliff entirely and recovers instantly; the durable pipeline already guarantees nothing is lost while dispatch slows. |
 
 ---
 

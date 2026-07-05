@@ -53,15 +53,12 @@ class Settings:
     # delivery window with margin. No fixed wait.
     S3_BUCKET: str = os.getenv("S3_BUCKET", "voicebot-recordings")
 
-    # ── Circuit breaker ───────────────────────────────────────────────────────
-    # When LLM usage hits 90% of capacity, the circuit breaker trips and the
-    # dialler freezes for 30 minutes. This was meant to prevent 429s.
-    # In practice it just means the dialler stops making calls while the LLM
-    # queue drains — business impact: zero new calls for half an hour.
-    #
-    # 1800 seconds = 30 minutes. The sales team noticed before the engineers did.
-    CIRCUIT_BREAKER_CAPACITY_THRESHOLD: float = 0.90
-    CIRCUIT_BREAKER_FREEZE_SECONDS: int = 1800
+    # ── Dialler backpressure ──────────────────────────────────────────────────
+    # Proportional dispatch factor: 1.0 below FULL_SPEED pressure, linear
+    # slowdown to STOP, 0.0 beyond. Recomputed live per request — no freeze.
+    BACKPRESSURE_FULL_SPEED_UTIL: float = float(os.getenv("BACKPRESSURE_FULL_SPEED_UTIL", "0.6"))
+    BACKPRESSURE_STOP_UTIL: float = float(os.getenv("BACKPRESSURE_STOP_UTIL", "0.95"))
+    BACKPRESSURE_BACKLOG_CEILING: int = int(os.getenv("BACKPRESSURE_BACKLOG_CEILING", "1000"))
 
     # ── Post-call processing ──────────────────────────────────────────────────
     # Single queue. Everything goes here. A "not interested" 10-second call

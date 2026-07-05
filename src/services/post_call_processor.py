@@ -28,7 +28,6 @@ from typing import Any, Dict, Optional
 from dataclasses import dataclass
 
 from src.config import settings
-from src.services.circuit_breaker import circuit_breaker
 from src.services.llm_client import LLMClient, get_llm_client
 
 logger = logging.getLogger(__name__)
@@ -64,17 +63,8 @@ class AnalysisResult:
 
 
 class PostCallProcessor:
-    """
-    Runs full LLM analysis on a transcript.
-
-    Currently called for every interaction that isn't a short call.
-    No pre-screening, no quota check before firing, no customer-level budgeting.
-
-    The circuit_breaker.record_postcall_start() call increments a Redis counter
-    used by the dialler's capacity check. But it tracks in-flight tasks, not
-    actual tokens/minute. By the time the circuit breaker trips (at 90% RPM),
-    we've already been 429-ing for a while.
-    """
+    """Runs full LLM analysis on a transcript. Admission control (rate
+    limits, budgets, triage) happens in the worker before this is called."""
 
     def __init__(self, llm_client: Optional[LLMClient] = None):
         self._llm_client = llm_client or get_llm_client()
@@ -82,25 +72,8 @@ class PostCallProcessor:
     async def process_post_call(
         self, ctx: PostCallContext, single_prompt: bool = True
     ) -> AnalysisResult:
-        """
-        Run LLM analysis and write result to interaction_metadata.
-
-        single_prompt=True means we run entity extraction, classification, and
-        summarisation in one LLM call. This was a cost optimisation over an
-        earlier version that made three separate calls. It's the right trade-off.
-
-        What this function does NOT do before calling the LLM:
-          - Check whether we're near the tokens/minute limit
-          - Check whether this customer has exceeded their allocated budget
-          - Consider whether this call's outcome even warrants full analysis
-        """
-
-        # Tells the circuit breaker an LLM request is in flight.
-        # Note: this increments llm:postcall:rpm but doesn't check it first.
-        # The check happens in circuit_breaker.check_capacity(), which is
-        # called by the dialler — not here, before spending the tokens.
-        await circuit_breaker.record_postcall_start()
-
+        """Single-prompt analysis (classification + entities + summary in one
+        call — the cheaper trade-off) written to interaction_metadata."""
         try:
             prompt = self._build_analysis_prompt(
                 ctx.transcript_text,
@@ -113,10 +86,6 @@ class PostCallProcessor:
             elapsed_ms = (datetime.utcnow() - start_time).total_seconds() * 1000
 
             result = self._parse_response(response, elapsed_ms)
-
-            # Result written to interaction_metadata — the dashboard's hot cache.
-            # There is no separate "analysis results" table. The JSONB column on
-            # the interactions row is the only place this data lives.
             await self._update_interaction_metadata(ctx.interaction_id, result)
 
             logger.info(
@@ -128,8 +97,6 @@ class PostCallProcessor:
                     "call_stage": result.call_stage,
                     "tokens_used": result.tokens_used,
                     "latency_ms": result.latency_ms,
-                    # tokens_used is logged here but never written back to any
-                    # counter that could enforce a per-customer budget.
                 },
             )
 
@@ -138,19 +105,9 @@ class PostCallProcessor:
         except Exception as e:
             logger.exception(
                 "postcall_analysis_failed",
-                extra={
-                    "interaction_id": ctx.interaction_id,
-                    "error": str(e),
-                    # If this is a 429 from the LLM provider, the error message
-                    # will say so. But the retry logic above doesn't distinguish
-                    # "retry in 1 second" (rate limit) from "retry in 60 seconds"
-                    # (transient failure) — it always waits 60 seconds.
-                },
+                extra={"interaction_id": ctx.interaction_id, "error": str(e)},
             )
             raise
-
-        finally:
-            await circuit_breaker.record_postcall_end()
 
     def _build_analysis_prompt(
         self,

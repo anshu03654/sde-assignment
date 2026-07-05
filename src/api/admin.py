@@ -116,6 +116,15 @@ async def get_audit_trail(interaction_id: UUID):
     ]
 
 
+@router.get("/dialler/capacity")
+async def dialler_capacity():
+    """Proportional backpressure signal: the dialler multiplies its outbound
+    rate by dispatch_factor. Replaces the binary circuit breaker (AC7)."""
+    from src.services.backpressure import dispatch_capacity
+
+    return await dispatch_capacity()
+
+
 @router.post("/dead-letters/{dead_letter_id}/replay")
 async def replay_dead_letter(dead_letter_id: UUID):
     """Put a dead step back in play after the underlying cause is fixed."""

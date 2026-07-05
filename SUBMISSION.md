@@ -77,6 +77,7 @@ Rate limiting, triage lanes, and budget enforcement slot into the analysis step 
 3. **Recording and analysis are independent parallel steps.** The LLM reads the transcript, not the audio. Splitting them removes the scaffold's 45-second recording wait from every analysis.
 4. **Downstream actions fire only after analysis exists.** The scaffold's empty-payload signal dispatch from the endpoint is deleted, not patched.
 5. **The short-call gate lives in the worker.** Any path into analysis — fresh, retried, replayed — hits it, so quota can't leak through crash recovery (AC8).
+6. **Lanes are physically separate queues.** Analyses route to `postcall_hot` or `postcall_cold` by their triage lane (unclassified defaults to hot — treat unknown as urgent until known otherwise), recordings to `recordings`. A 100K cold backlog cannot occupy a hot worker's attention, and capacity is a deployment knob: `celery worker -Q postcall_hot` scales urgent throughput independently of everything else.
 
 ---
 

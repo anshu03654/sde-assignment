@@ -266,6 +266,16 @@ async def _run_recording(step: PipelineStep) -> dict:
     return {"s3_key": s3_key}
 
 
+def queue_for(step: PipelineStep) -> str:
+    """Route by work type and lane. Unclassified analyses go hot: treating an
+    unknown call as urgent until triage says otherwise is the safe default."""
+    if step.step == StepName.RECORDING.value:
+        return settings.CELERY_QUEUE_RECORDINGS
+    if step.lane == "cold":
+        return settings.CELERY_QUEUE_COLD
+    return settings.CELERY_QUEUE_HOT
+
+
 async def reconcile() -> int:
     """Re-enqueue work that fell through: due pending/deferred steps, expired
     leases (crashed workers), and enqueues Celery lost. Runs on beat."""
@@ -274,7 +284,9 @@ async def reconcile() -> int:
         if step.lease_expires_at is not None:
             if not await step_machine.release_expired_lease(step.id):
                 continue  # heartbeat raced us; worker is alive
-        task = process_pipeline_step.apply_async(args=[str(step.id)])
+        task = process_pipeline_step.apply_async(
+            args=[str(step.id)], queue=queue_for(step)
+        )
         await step_machine.mark_enqueued(step.id, task.id)
         recovered += 1
     if recovered:

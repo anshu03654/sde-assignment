@@ -66,6 +66,12 @@ class Settings:
     POSTCALL_MAX_RETRIES: int = 3
     POSTCALL_RETRY_DELAY: int = 60  # Fixed delay — not exponential backoff
 
+    # Lane-routed queues: hot and cold analyses never share a line, and
+    # recordings never compete with either. Workers scale per queue.
+    CELERY_QUEUE_HOT: str = "postcall_hot"
+    CELERY_QUEUE_COLD: str = "postcall_cold"
+    CELERY_QUEUE_RECORDINGS: str = "recordings"
+
     # ── Durable pipeline steps ────────────────────────────────────────────────
     # A running step holds a lease; if the worker dies, the lease expires and
     # the reconciler re-enqueues. Failures back off exponentially: 30s doubling

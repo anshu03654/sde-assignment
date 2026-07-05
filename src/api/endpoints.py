@@ -19,7 +19,7 @@ from pydantic import BaseModel
 from src.models import StepName
 from src.services.audit import audit_logger
 from src.services.pipeline_steps import step_machine
-from src.tasks.celery_tasks import process_pipeline_step
+from src.tasks.celery_tasks import process_pipeline_step, queue_for
 from src.utils.db import async_session_factory
 
 logger = logging.getLogger(__name__)
@@ -117,7 +117,9 @@ async def end_interaction(
         # message, the reconciler re-enqueues from the pending rows.
         for step in created:
             try:
-                task = process_pipeline_step.apply_async(args=[str(step.id)])
+                task = process_pipeline_step.apply_async(
+                    args=[str(step.id)], queue=queue_for(step)
+                )
                 await step_machine.mark_enqueued(step.id, task.id)
             except Exception as e:
                 logger.warning(

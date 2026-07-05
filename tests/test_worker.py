@@ -140,6 +140,38 @@ async def test_short_transcript_never_touches_llm():
 
 
 @pytest.mark.asyncio
+async def test_queue_routing_by_lane():
+    from src.config import settings
+    from src.tasks.celery_tasks import queue_for
+
+    analysis = await make_step()
+    assert queue_for(analysis) == settings.CELERY_QUEUE_HOT  # unclassified → hot
+
+    await step_machine.set_lane(analysis.id, "cold")
+    assert queue_for(await step_machine.get(analysis.id)) == settings.CELERY_QUEUE_COLD
+
+    recording = await make_step(step_name=StepName.RECORDING.value, payload={})
+    assert queue_for(recording) == settings.CELERY_QUEUE_RECORDINGS
+
+
+@pytest.mark.asyncio
+async def test_reconciler_routes_cold_step_to_cold_queue():
+    from src.config import settings
+    from tests.test_pipeline_steps import force_due
+
+    step = await make_step()
+    await step_machine.set_lane(step.id, "cold")
+    await force_due(step.id)
+
+    fake_task = MagicMock(id="routed")
+    with patch("src.tasks.celery_tasks.process_pipeline_step.apply_async", return_value=fake_task) as enq:
+        await reconcile()
+
+    ours = [c for c in enq.call_args_list if c.kwargs.get("args") == [str(step.id)]]
+    assert ours and ours[0].kwargs["queue"] == settings.CELERY_QUEUE_COLD
+
+
+@pytest.mark.asyncio
 async def test_reconciler_recovers_expired_lease():
     step = await make_step()
     claimed = await step_machine.claim(step.id)
